@@ -4,46 +4,121 @@
 
 The MindVault web app uses [rollup-plugin-visualizer](https://github.com/btd/rollup-plugin-visualizer) to produce an interactive treemap of the production bundle. This lets contributors spot dependency bloat before it reaches main.
 
-## Size budget
+`web/vite.config.ts` splits the output into named chunks via `build.rollupOptions.output.manualChunks` and enforces a CI budget via `scripts/bundle-budget.mjs`.
 
-| Metric | Budget |
-|--------|--------|
+---
+
+## Chunk splitting strategy
+
+| Chunk name            | Contents                                                                                              | Load timing                                                             |
+| --------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `react-vendor`        | `react`, `react-dom`                                                                                  | Initial (always)                                                        |
+| `i18n-vendor`         | `i18next`, `react-i18next`                                                                            | Initial (always)                                                        |
+| `index`               | App shell, routing, catalog page, shared hooks                                                        | Initial (always)                                                        |
+| `stellar-sdk`         | `@stellar/stellar-sdk` (XDR + Horizon client)                                                         | Deferred — only when receipt verification or on-chain registration runs |
+| `stellar-freighter`   | `@stellar/freighter-api`                                                                              | Deferred — only when wallet interaction is triggered                    |
+| `x402`                | `@x402/fetch`, `@x402/stellar`                                                                        | Deferred — only when a purchase flow starts                             |
+| _(lazy route chunks)_ | `CreatorPage`, `AnalyticsPage`, `PurchasesPage`, `AgentPage`, `LeaderboardPage`, `ResourceDetailPage` | Deferred — React.lazy(), fetched on first navigation                    |
+
+> **Why keep stellar-sdk / x402 deferred?**  
+> `@stellar/stellar-sdk` ships ~600 KB of compiled XDR code. A visitor browsing the public catalog never triggers receipt verification or on-chain registration, so they should never download it. `@x402/fetch` + `@x402/stellar` add another ~200 KB. Together these two groups account for more than half the total bundle weight; keeping them out of the initial load is the single most effective page-speed improvement available.
+
+---
+
+## Size budgets
+
+### Per-chunk warning threshold
+
+| Metric                             | Budget                    |
+| ---------------------------------- | ------------------------- |
 | Individual chunk warning threshold | **800 KB** (uncompressed) |
 
-Vite emits a warning for any chunk that exceeds 800 KB. The CI build (`pnpm --filter @mindvault/web build`) will surface these warnings in the job log so regressions are visible on every PR.
+Vite emits a warning for any chunk that exceeds 800 KB. The CI build (`pnpm --filter @mindvault/web build`) surfaces these warnings in the job log.
 
-## Baseline (as of initial measurement)
+### Initial JS gzip budget (CI-enforced)
 
-Run `pnpm --filter @mindvault/web bundle:stats` to generate an up-to-date `web/stats.html` report. The table below documents the baseline established when bundle analysis was introduced.
+| Metric                    | Budget     |
+| ------------------------- | ---------- |
+| Initial JS payload (gzip) | **275 KB** |
 
-| Chunk | Approx. gzip size | Notes |
-|-------|-------------------|-------|
-| `index` (React + app code) | ~120 KB | Main entry |
-| `@stellar/stellar-sdk` | ~210 KB | Stellar SDK — large but necessary |
-| `@stellar/freighter-api` | ~30 KB | Wallet connector |
-| `i18next` + translations | ~45 KB | EN + ES locales |
-| `@sentry/react` | ~40 KB | Error tracking |
-| **Total (gzip)** | **~445 KB** | Well within budget |
+The initial payload is the sum of all chunks the browser must fetch before the landing page (CatalogPage) becomes interactive — `react-vendor`, `i18n-vendor`, and `index`. Heavy vendor chunks (stellar-sdk, stellar-freighter, x402) and all lazy route chunks are excluded.
 
-> These figures are approximate. Always regenerate the report after adding or upgrading dependencies.
+The budget is enforced by `scripts/bundle-budget.mjs` and runs in CI immediately after the build step (see `.github/workflows/pr.yml`, job `test-web`).
+
+---
+
+## Baseline measurements
+
+Run `pnpm --filter @mindvault/web bundle:stats` to generate an up-to-date `web/stats.html` treemap, then run `pnpm --filter @mindvault/web bundle:budget` to check the current figures against the budget.
+
+| Chunk                         | Approx. gzip size | Load timing |
+| ----------------------------- | ----------------- | ----------- |
+| `react-vendor`                | ~45 KB            | Initial     |
+| `i18n-vendor`                 | ~45 KB            | Initial     |
+| `index` (app shell + catalog) | ~130 KB           | Initial     |
+| **Initial total**             | **~220 KB**       | —           |
+| `stellar-sdk`                 | ~210 KB           | Deferred    |
+| `stellar-freighter`           | ~30 KB            | Deferred    |
+| `x402`                        | ~55 KB            | Deferred    |
+| Lazy route chunks (×6)        | ~15–25 KB each    | Deferred    |
+| **Full bundle total (gzip)**  | **~560 KB**       | —           |
+
+> Figures are approximate and will shift with dependency upgrades. Always regenerate before quoting them.
+
+---
 
 ## Generating a local report
 
 ```bash
-# From the repo root:
+# From the repo root — builds and opens the visualizer treemap:
 pnpm --filter @mindvault/web bundle:stats
-# Opens web/stats.html in your default browser (macOS/Linux).
-# On Windows: open web/stats.html manually after the build completes.
+
+# Check the initial JS budget locally (run after the build above):
+pnpm --filter @mindvault/web bundle:budget
 ```
 
 `web/stats.html` is listed in `.gitignore` and is never committed.
 
+---
+
 ## CI enforcement
 
-`pnpm --filter @mindvault/web build` runs on every PR via `.github/workflows/pr.yml`. Vite prints a warning to stdout when any chunk exceeds the 800 KB threshold — check the **Typecheck, build, lint, and tests** job log for lines like:
+Two independent checks run on every PR (`.github/workflows/pr.yml`, job `test-web`):
 
-```
-(!) Some chunks are larger than 800 kB after minification.
-```
+1. **Build step** — `pnpm --filter @mindvault/web build`  
+   Vite prints a warning when any single chunk exceeds 800 KB (uncompressed). Check the job log for lines like:
 
-If you see this warning, investigate with `bundle:stats` and consider code-splitting or replacing the offending dependency.
+   ```
+   (!) Some chunks are larger than 800 kB after minification.
+   ```
+
+2. **Budget step** — `pnpm --filter @mindvault/web bundle:budget`  
+   `scripts/bundle-budget.mjs` computes the gzip size of every initial chunk, prints a delta table, and exits non-zero if the total exceeds 275 KB. The output looks like:
+   ```
+   INITIAL chunks (loaded on landing page):
+     index-BxYz1a2b.js                              131.2 KB  ████████████████
+     react-vendor-CdEf3g4h.js                        45.0 KB  █████
+     i18n-vendor-IjKl5m6n.js                         44.8 KB  █████
+
+   DEFERRED chunks (fetched on-demand):
+     stellar-sdk-OpQr7s8t.js                        210.4 KB
+     x402-UvWx9y0z.js                                55.1 KB
+     stellar-freighter-AbCd1e2f.js                   29.8 KB
+     ...
+
+   ──────────────────────────────────────────────────────────────
+     Initial JS total (gzip):       221.0 KB
+     Budget:                        275.0 KB
+     Usage:                           80.4%
+   ──────────────────────────────────────────────────────────────
+
+   ✓  Budget OK — initial JS is 221.0 KB (budget 275.0 KB)
+   ```
+
+If the budget step fails, investigate with `bundle:stats`, then either optimise the offending import or update the budget and document the rationale here.
+
+---
+
+## Adjusting the budget
+
+Edit the `INITIAL_JS_BUDGET_BYTES` constant at the top of `scripts/bundle-budget.mjs` and update the table in this document. Keep the git commit message and PR description clear about why the budget moved.

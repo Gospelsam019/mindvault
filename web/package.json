@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "bundle:stats": "tsc && vite build && open stats.html",
+    "bundle:budget": "node ../scripts/bundle-budget.mjs",
     "preview": "vite preview",
     "test": "vitest run"
   },

@@ -55,10 +55,7 @@ const MID_SETTLEMENT_ABORT_MESSAGE =
  *
  * @param address - The connected wallet address, or null when disconnected.
  */
-export function useBuyResource(
-  address: string | null,
-  adapter?: WalletAdapter | null,
-): BuyState {
+export function useBuyResource(address: string | null, adapter?: WalletAdapter | null): BuyState {
   const [status, setStatus] = useState<BuyStatus>("idle");
   const [result, setResult] = useState<PurchaseResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -134,10 +131,8 @@ export function useBuyResource(
       if (inFlightRef.current) return;
 
       if (!address) {
-        setStatus("error");
-        setError("Connect your Stellar wallet before buying.");
         setErrorCode("WALLET_MISMATCH");
-        setError("Connect your Freighter wallet before buying.");
+        setError("Connect your Stellar wallet before buying.");
         setAbortedMidSettlement(false);
         transition("failed");
         return;
@@ -160,17 +155,12 @@ export function useBuyResource(
         // Preflight: a wrong active network produces a confusing facilitator
         // rejection mid-flow, so catch it before asking the user to sign.
         const mismatch = await checkNetwork(expectedNetworkPassphrase(), adapter);
-        if (mismatch) throw new PurchaseError(mismatch);
-
-        const purchase = await purchaseResource(accessUrl, address, adapter ?? undefined);
-        // Preflight: catch wrong active network before initiating 402 + signing.
-        const mismatch = await checkNetwork(expectedNetworkPassphrase());
         if (controller.signal.aborted) return;
         if (mismatch) {
           throw new PurchaseError(mismatch, undefined, "NETWORK_MISMATCH");
         }
 
-        const purchase = await purchaseResource(accessUrl, address, {
+        const purchase = await purchaseResource(accessUrl, address, adapter ?? undefined, {
           signal: controller.signal,
           onPhaseChange: (phase) => {
             if (controller.signal.aborted) return;
@@ -200,7 +190,9 @@ export function useBuyResource(
         }
 
         setError(err instanceof Error ? err.message : "Purchase failed. Please try again.");
-        setErrorCode(err instanceof PurchaseError ? (err.code ?? "PAYMENT_FAILED") : "PAYMENT_FAILED");
+        setErrorCode(
+          err instanceof PurchaseError ? (err.code ?? "PAYMENT_FAILED") : "PAYMENT_FAILED",
+        );
         setAbortedMidSettlement(false);
         transition("failed");
       } finally {
@@ -212,8 +204,7 @@ export function useBuyResource(
         }
       }
     },
-    [address, adapter],
-    [address, transition],
+    [address, adapter, transition],
   );
 
   const reset = useCallback(() => {
