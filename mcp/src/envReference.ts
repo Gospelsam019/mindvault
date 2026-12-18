@@ -241,6 +241,19 @@ export const ENV_VAR_DOCS: EnvVarDoc[] = [
     source: "mcp/src/purchaseHistory.ts",
   },
   {
+    name: "MINDVAULT_STORAGE",
+    description:
+      'Purchase-receipt storage backend: "json" (the purchases file) or "sqlite" (an indexed WAL database; needs Node.js 22.13+ for node:sqlite). Existing JSON receipts are imported once and the JSON file is kept as <file>.pre-sqlite.bak.',
+    default: "json",
+    source: "mcp/src/purchaseHistory.ts",
+  },
+  {
+    name: "MINDVAULT_PURCHASES_DB",
+    description: "Path of the SQLite receipt database used when MINDVAULT_STORAGE=sqlite.",
+    default: "purchases.db beside MINDVAULT_PURCHASES_FILE",
+    source: "mcp/src/purchaseHistory.ts",
+  },
+  {
     name: "MINDVAULT_PURCHASES_EPOCH",
     description:
       "Optional epoch identifier recorded on local purchase receipts to prevent cross-wallet history mixing after resets.",

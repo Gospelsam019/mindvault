@@ -77,6 +77,7 @@ import {
   serializeMetricsExport,
   type MetricsExportFormat,
 } from "./metrics.js";
+import { RpcFailover, resolveFailoverConfig } from "./rpcFailover.js";
 import {
   createMockFetch,
   mockEnabledFromEnv,
@@ -91,7 +92,28 @@ import {
   mockSetListed,
   mockSetTags,
 } from "./mock.js";
-import { purchaseHistoryTool, recordPurchase } from "./purchaseHistory.js";
+import { listPurchases, purchaseHistoryTool, recordPurchase } from "./purchaseHistory.js";
+import {
+  CATALOG_SUMMARY_URI,
+  RECEIPTS_RECENT_URI,
+  RECENT_RECEIPTS_LIMIT,
+  RESOURCE_TEMPLATE_URI,
+  WALLET_ACTIVE_URI,
+  catalogSummaryView,
+  parseMindvaultUri,
+  recentReceiptsView,
+  walletView,
+} from "./resourceUris.js";
+import { ResourceWatchRegistry, resolveResourceWatchMs } from "./resourceWatch.js";
+import { mapHttpError, mcpError } from "./errorMapping.js";
+import {
+  ErrorCode,
+  ListResourceTemplatesRequestSchema,
+  McpError,
+  SubscribeRequestSchema,
+  UnsubscribeRequestSchema,
+  type TextResourceContents,
+} from "@modelcontextprotocol/sdk/types.js";
 import {
   cancellableSleep,
   canceledToolResult,
@@ -300,7 +322,6 @@ import {
 } from "./tools/publish.js";
 export { acceptTransfer, cancelTransfer };
 import { buyLease, leaseStatus } from "./tools/leases.js";
-import { subscribeResource } from "./resourceSubscriptionTool.js";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -348,6 +369,10 @@ const metrics = createMetricsRecorder(
   metricsEnabledFromEnv(process.env),
   resolveToolDurationBudget(process.env),
 );
+
+// Soroban endpoint health (#423). Shared across diagnostics so breaker state and
+// latency samples persist for the life of the server process.
+const rpcFailover = new RpcFailover(resolveFailoverConfig(process.env, SOROBAN_RPC_URL));
 
 initAuditLogging(process.env);
 
@@ -685,13 +710,31 @@ async function registryHealth(): Promise<string> {
 
   deps.push(await checkDependency("MindVault API", `${BASE_URL}/resources`));
   deps.push(await checkDependency("Horizon", `${HORIZON_URL}`));
-  deps.push(
-    await checkDependency("Soroban RPC", SOROBAN_RPC_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getNetwork", params: {} }),
+  // Probe every configured Soroban endpoint (one when no failover list is set).
+  // Each probe feeds the failover breaker and the metrics recorder, so the
+  // health report reflects what the server actually observed (#423).
+  const sorobanEndpoints = rpcFailover.endpoints;
+  const sorobanBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getNetwork", params: {} });
+  const sorobanProbes = await Promise.all(
+    sorobanEndpoints.map(async (endpoint) => {
+      const started = Date.now();
+      const status = await checkDependency(
+        sorobanEndpoints.length > 1 ? `Soroban RPC ${endpoint}` : "Soroban RPC",
+        endpoint,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: sorobanBody,
+        },
+      );
+      const elapsed = Date.now() - started;
+      if (status.ok) rpcFailover.recordSuccess(endpoint, elapsed);
+      else rpcFailover.recordFailure(endpoint);
+      metrics.recordRpcAttempt(endpoint, elapsed, status.ok);
+      return status;
     }),
   );
+  deps.push(...sorobanProbes);
 
   if (REGISTRY_CONTRACT_ID) {
     deps.push({
@@ -729,6 +772,16 @@ async function registryHealth(): Promise<string> {
     return `${icon} ${d.name}: ${d.message}`;
   });
   lines.unshift(allOk ? "All dependencies healthy." : "Some dependencies are unhealthy.", "");
+  if (sorobanEndpoints.length > 1) {
+    lines.push("", "Soroban RPC endpoints (failover order):");
+    for (const h of rpcFailover.healthSnapshot()) {
+      const latency = h.ewmaLatencyMs === null ? "n/a" : `${Math.round(h.ewmaLatencyMs)}ms`;
+      lines.push(
+        `  ${h.endpoint}: state=${h.state}, latency(ewma)=${latency}, ` +
+          `errors=${h.failures}/${h.requests}`,
+      );
+    }
+  }
   return lines.join("\n");
 }
 
@@ -2490,6 +2543,7 @@ export async function subscribeResourceHandler(
     intervalMs?: unknown;
   },
   onProgress?: ResourceProgressReporter,
+  onResourceUpdated?: (uri: string) => Promise<void> | void,
 ): Promise<string> {
   const resourceId = (args.resourceId ?? "").trim();
   if (!resourceId) {
@@ -2509,6 +2563,7 @@ export async function subscribeResourceHandler(
       timeoutMs,
       intervalMs,
       sleep: sleepMs,
+      onResourceUpdated,
     },
     onProgress,
   );
@@ -4605,11 +4660,16 @@ async function dispatchToolOutcome(
         return publishBatch(typedItems, onProgress);
       }
       case "mindvault_subscribe_resource":
-        return subscribeResource(requiredString(args, "resourceId"), {
-          intervalMs: optionalNumber(args, "intervalMs"),
-          timeoutMs: optionalNumber(args, "timeoutMs"),
+        return subscribeResourceHandler(
+          {
+            resourceId: requiredString(args, "resourceId"),
+            wait: args.wait,
+            timeoutMs: args.timeoutMs,
+            intervalMs: args.intervalMs,
+          },
           onProgress,
-        });
+          (uri) => server.sendResourceUpdated({ uri }),
+        );
       case "mindvault_buy":
         return trackPurchaseAttempt(
           activeProfileName,
@@ -4807,14 +4867,56 @@ export function normalizeToolResultForTest(name: string, outcome: ToolOutcome) {
 
 const server = new Server(
   { name: "mindvault", version: "1.0.0" },
-  { capabilities: { tools: {}, prompts: {}, resources: {} } },
+  { capabilities: { tools: {}, prompts: {}, resources: { subscribe: true } } },
 );
 
-// ── MCP resources (#545) ─────────────────────────────────────────────────────
-// The vault catalog is exposed as resources so agents can discover entries
-// (resources/list) and read their public metadata (resources/read) without
-// invoking a tool. URIs are stable: mindvault://resource/<id>. Reads never
-// return gated content — only the public meta endpoint is consulted.
+// ── MCP resources (#545, #426) ───────────────────────────────────────────────
+// The vault is exposed as resources so agents can read it without invoking a
+// tool. Reads never return gated content, and the wallet resource carries the
+// public key and balances only.
+//
+//   mindvault://resource/{id}     catalog entry, public metadata (template)
+//   mindvault://wallet/active     public key and balances
+//   mindvault://receipts/recent   recent purchase receipts
+//   mindvault://catalog/summary   catalog counts and a sample
+//   mindvault://server/metadata   server metadata
+
+function jsonContents(uri: string, value: unknown): TextResourceContents {
+  return { uri, mimeType: "application/json", text: JSON.stringify(value, null, 2) };
+}
+
+const LIVE_RESOURCES: McpResource[] = [
+  {
+    uri: WALLET_ACTIVE_URI,
+    name: "Active wallet",
+    description: "Public key and balances of the active wallet. Secret keys are never included.",
+    mimeType: "application/json",
+  },
+  {
+    uri: RECEIPTS_RECENT_URI,
+    name: "Recent receipts",
+    description: `The ${RECENT_RECEIPTS_LIMIT} most recent local purchase receipts.`,
+    mimeType: "application/json",
+  },
+  {
+    uri: CATALOG_SUMMARY_URI,
+    name: "Catalog summary",
+    description: "Catalog size, verified count, and a short sample of entries.",
+    mimeType: "application/json",
+  },
+];
+
+server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
+  resourceTemplates: [
+    {
+      uriTemplate: RESOURCE_TEMPLATE_URI,
+      name: "MindVault catalog resource",
+      description:
+        "Public metadata for one catalog entry by id (from mindvault_browse or mindvault_search).",
+      mimeType: "application/json",
+    },
+  ],
+}));
 
 server.setRequestHandler(ListResourcesRequestSchema, async () => {
   let catalogResources: McpResource[] = [];
@@ -4823,21 +4925,124 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => {
   } catch {
     logger.warn("MindVault MCP catalog resources unavailable; exposing server metadata only.");
   }
-  return { resources: [serverMetadataResource(), ...catalogResources] };
+  return { resources: [serverMetadataResource(), ...LIVE_RESOURCES, ...catalogResources] };
 });
 
-server.setRequestHandler(ReadResourceRequestSchema, async (request) => ({
-  contents: [
-    request.params.uri === SERVER_METADATA_URI
-      ? readServerMetadata(request.params.uri, {
+async function readWalletActiveContents(): Promise<TextResourceContents> {
+  const view = walletView(currentWallet());
+  const balances = view.publicKey ? await getBalanceDetails(view.publicKey) : null;
+  return jsonContents(WALLET_ACTIVE_URI, {
+    ...view,
+    balances: balances
+      ? { status: balances.status, xlm: balances.xlmBalance, usdc: balances.usdcBalance }
+      : null,
+  });
+}
+
+async function readCatalogSummaryContents(): Promise<TextResourceContents> {
+  const res = await jsonFetch(`${BASE_URL}/resources`);
+  if (!res.ok) {
+    throw mcpError(
+      mapHttpError({
+        operation: "Read catalog summary failed",
+        source: "api",
+        status: res.status,
+        data: res.data,
+      }),
+    );
+  }
+  return jsonContents(
+    CATALOG_SUMMARY_URI,
+    catalogSummaryView(Array.isArray(res.data) ? (res.data as unknown[]) : []),
+  );
+}
+
+server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+  const uri = request.params.uri;
+  if (uri === SERVER_METADATA_URI) {
+    return {
+      contents: [
+        readServerMetadata(uri, {
           activeNetwork: STELLAR_NETWORK,
           registryId: REGISTRY_CONTRACT_ID || null,
           toolCapabilityVersion: MCP_TOOL_CAPABILITY_VERSION,
           status: "running",
-        })
-      : await readCatalogResource(request.params.uri),
-  ],
-}));
+        }),
+      ],
+    };
+  }
+  const parsed = parseMindvaultUri(uri);
+  switch (parsed.kind) {
+    case "catalog-item":
+      return { contents: [await readCatalogResource(uri)] };
+    case "wallet-active":
+      return { contents: [await readWalletActiveContents()] };
+    case "receipts-recent":
+      return {
+        contents: [jsonContents(RECEIPTS_RECENT_URI, recentReceiptsView(listPurchases({})))],
+      };
+    case "catalog-summary":
+      return { contents: [await readCatalogSummaryContents()] };
+    case "invalid":
+      throw new McpError(ErrorCode.InvalidParams, parsed.reason);
+  }
+});
+
+// ── resources/subscribe (#426) ───────────────────────────────────────────────
+// A subscribed catalog entry is re-read on an interval. When a watched field
+// (title, description, price, verification status, listing, type) changes, the
+// server sends notifications/resources/updated for its URI.
+
+let stopResourceWatch: (() => void) | null = null;
+
+const resourceWatch = new ResourceWatchRegistry({
+  fetchMeta: async (id) => {
+    const res = await jsonFetch(`${BASE_URL}/resources/${encodeURIComponent(id)}/meta`);
+    if (!res.ok) {
+      if (res.status === 404) {
+        throw new McpError(ErrorCode.InvalidParams, `Resource "${id}" not found.`);
+      }
+      throw mcpError(
+        mapHttpError({
+          operation: "Watch resource failed",
+          source: "api",
+          status: res.status,
+          data: res.data,
+        }),
+      );
+    }
+    return res.data;
+  },
+  notify: (uri) => server.sendResourceUpdated({ uri }),
+  onError: (err) => logger.warn(`MindVault MCP resource watch: ${safeErrorMessage(err)}`),
+});
+
+server.setRequestHandler(SubscribeRequestSchema, async (request) => {
+  const parsed = parseMindvaultUri(request.params.uri);
+  if (parsed.kind !== "catalog-item") {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      parsed.kind === "invalid"
+        ? parsed.reason
+        : `Only catalog resources can be subscribed to: ${RESOURCE_TEMPLATE_URI}.`,
+    );
+  }
+  await resourceWatch.subscribe(parsed.id);
+  stopResourceWatch ??= resourceWatch.start(
+    resolveResourceWatchMs(process.env.MINDVAULT_RESOURCE_WATCH_MS),
+  );
+  return {};
+});
+
+server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
+  const parsed = parseMindvaultUri(request.params.uri);
+  if (parsed.kind === "catalog-item") resourceWatch.unsubscribe(parsed.id);
+  if (resourceWatch.size === 0 && stopResourceWatch) {
+    stopResourceWatch();
+    stopResourceWatch = null;
+  }
+  return {};
+});
 
 // ListTools is derived from TOOL_DEFINITIONS rather than restated here (#596).
 // The handler used to carry its own copy of the whole list, which had drifted
