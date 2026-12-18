@@ -23,7 +23,66 @@ export default defineConfig(({ mode }) => {
 
   return {
     build: {
-      chunkSizeWarningLimit: 800, // Budget baseline
+      // Warn if any individual chunk exceeds 800 KB (uncompressed).
+      chunkSizeWarningLimit: 800,
+      rollupOptions: {
+        output: {
+          /**
+           * Manual chunk splitting strategy (issue #384).
+           *
+           * Goals:
+           *   1. Keep the initial landing-page bundle free of heavy creator /
+           *      analytics dashboard code (those pages are React.lazy in App.tsx).
+           *   2. Isolate @stellar/stellar-sdk and @x402/* into their own chunks so
+           *      that SDK upgrades only invalidate those chunks, not the whole app.
+           *   3. Put React + react-dom in a stable "react-vendor" chunk that
+           *      changes only when React itself is upgraded.
+           *
+           * Secondary dashboards (CreatorPage, AnalyticsPage, PurchasesPage,
+           * AgentPage, LeaderboardPage) are already lazy-loaded via React.lazy()
+           * in App.tsx, so Rollup will split them automatically without any
+           * manual entry here — no circular chunk warnings arise.
+           */
+          manualChunks(id: string) {
+            // ── Stellar SDK ───────────────────────────────────────────────────
+            // @stellar/stellar-sdk pulls in a large compiled XDR layer (~600 KB
+            // unminified). Isolate it so users who never click "Register on-chain"
+            // or "Verify" do not pay the parse cost on first load.
+            if (id.includes("node_modules/@stellar/stellar-sdk")) {
+              return "stellar-sdk";
+            }
+
+            // ── Freighter wallet connector ────────────────────────────────────
+            if (id.includes("node_modules/@stellar/freighter-api")) {
+              return "stellar-freighter";
+            }
+
+            // ── x402 payment protocol ─────────────────────────────────────────
+            // @x402/fetch and @x402/stellar together handle the HTTP 402 flow.
+            // They share enough internal code that keeping them in one chunk
+            // avoids cross-chunk duplication.
+            if (id.includes("node_modules/@x402/")) {
+              return "x402";
+            }
+
+            // ── React core ───────────────────────────────────────────────────
+            // react + react-dom change only on React version bumps; a dedicated
+            // chunk gives browsers a stable long-lived cache entry.
+            if (id.includes("node_modules/react/") || id.includes("node_modules/react-dom/")) {
+              return "react-vendor";
+            }
+
+            // ── i18n ─────────────────────────────────────────────────────────
+            if (id.includes("node_modules/i18next") || id.includes("node_modules/react-i18next")) {
+              return "i18n-vendor";
+            }
+
+            // All other node_modules fall into Rollup's default chunk logic so
+            // that naturally co-loaded modules stay together and circular chunk
+            // warnings are avoided.
+          },
+        },
+      },
     },
     plugins: [
       react(),

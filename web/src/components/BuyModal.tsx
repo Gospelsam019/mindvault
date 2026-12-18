@@ -1,11 +1,7 @@
-import React from "react";
-import { useBuyResource } from "../hooks/useBuyResource.js";
-import { ModalDialog } from "./ModalDialog.js";
-import React, { useEffect, useRef } from "react";
-import { useBuyResource } from "../hooks/useBuyResource.js";
-import type { WalletAdapter } from "../lib/walletAdapter.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useBuyResource, type BuyStatus } from "../hooks/useBuyResource.js";
+import type { WalletAdapter } from "../lib/walletAdapter.js";
+import { ModalDialog } from "./ModalDialog.js";
 
 interface BuyModalProps {
   resourceTitle: string;
@@ -21,16 +17,20 @@ interface BuyModalProps {
   onCopyUrl: (url: string) => void;
 }
 
-const PHASE_COPY: Record<Extract<BuyStatus, "requesting_402" | "awaiting_signature" | "settling">, string> = {
+const PHASE_COPY: Record<
+  Extract<BuyStatus, "requesting_402" | "awaiting_signature" | "settling">,
+  string
+> = {
   requesting_402: "Requesting x402 payment challenge…",
-  awaiting_signature: "Approve the USDC authorization in Freighter…",
+  awaiting_signature: "Approve the USDC authorization in your wallet…",
   settling: "Submitting payment and waiting for Stellar settlement…",
 };
 
 /**
  * One-click x402 purchase dialog (issues #219, #369). Confirms price and
- * recipient, runs the guarded state-machine payment flow with Freighter, and
- * surfaces clear recovery instructions if closed mid-settlement.
+ * recipient, runs the guarded state-machine payment flow with the connected
+ * wallet adapter, and surfaces clear recovery instructions if closed
+ * mid-settlement.
  */
 export function BuyModal({
   resourceTitle,
@@ -42,10 +42,8 @@ export function BuyModal({
   onClose,
   onCopyUrl,
 }: BuyModalProps) {
-  const { status, result, error, buy, reset } = useBuyResource(walletAddress);
-  const { status, result, error, buy, reset } = useBuyResource(walletAddress, walletAdapter);
   const { status, isInFlight, result, error, abortedMidSettlement, buy, abort, reset } =
-    useBuyResource(walletAddress);
+    useBuyResource(walletAddress, walletAdapter);
   const [showMidSettlementWarning, setShowMidSettlementWarning] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -100,147 +98,18 @@ export function BuyModal({
       title="Buy resource"
       titleId="buy-title"
       onClose={handleClose}
-      preventClose={status === "paying"}
+      preventClose={closeDisabled}
       closeLabel="Close"
       maxWidthClassName="max-w-md"
     >
-      {/* ── Confirm ─────────────────────────────────────────────────────── */}
-      {(status === "idle" || status === "paying") && (
+      {/* ── Confirm / In-flight ─────────────────────────────────────────── */}
+      {(status === "idle" || isInFlight) && (
         <div className="space-y-4">
           <p className="text-sm text-gray-600 dark:text-gray-300">{resourceTitle}</p>
           <dl className="space-y-2 rounded-lg bg-gray-50 p-4 text-sm dark:bg-gray-900">
             <div className="flex justify-between">
               <dt className="text-gray-500 dark:text-gray-400">Price</dt>
               <dd className="font-medium text-indigo-600 dark:text-indigo-400">{price} USDC</dd>
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="buy-title"
-        tabIndex={-1}
-        className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl outline-none dark:bg-gray-800"
-      >
-        <div className="mb-4 flex items-center justify-between">
-          <h2 id="buy-title" className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-            Buy resource
-          </h2>
-          <button
-            onClick={handleClose}
-            aria-label="Close"
-            disabled={closeDisabled}
-            className="rounded-full p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-gray-700"
-          >
-            ✕
-          </button>
-        </div>
-
-        {/* ── Confirm / In-flight ─────────────────────────────────────────── */}
-        {(status === "idle" || isInFlight) && (
-          <div className="space-y-4">
-            <p className="text-sm text-gray-600 dark:text-gray-300">{resourceTitle}</p>
-            <dl className="space-y-2 rounded-lg bg-gray-50 p-4 text-sm dark:bg-gray-900">
-              <div className="flex justify-between">
-                <dt className="text-gray-500 dark:text-gray-400">Price</dt>
-                <dd className="font-medium text-indigo-600 dark:text-indigo-400">{price} USDC</dd>
-              </div>
-              <div className="flex justify-between gap-3">
-                <dt className="text-gray-500 dark:text-gray-400">Pays to</dt>
-                <dd
-                  className="truncate font-mono text-xs text-gray-700 dark:text-gray-300"
-                  title={recipient}
-                >
-                  {recipient}
-                </dd>
-              </div>
-            </dl>
-
-            {!walletAddress && (
-              <p className="text-sm text-amber-600 dark:text-amber-400">
-                Connect your Stellar wallet to pay, or use Copy URL below.
-              </p>
-            )}
-
-            {status === "paying" ? (
-              <div
-                role="status"
-                aria-busy="true"
-                className="flex items-center gap-3 text-sm text-gray-600 dark:text-gray-300"
-              >
-                <span className="h-5 w-5 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent" />
-                Approve in {walletAdapter?.name ?? "your wallet"} and wait for settlement…
-            {inFlightCopy ? (
-              <div className="space-y-3">
-                <div
-                  role="status"
-                  aria-busy="true"
-                  data-phase={status}
-                  className="flex items-center gap-3 text-sm text-gray-600 dark:text-gray-300"
-                >
-                  <span className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent" />
-                  <span>{inFlightCopy}</span>
-                </div>
-
-                {(status === "requesting_402" || status === "awaiting_signature") && (
-                  <button
-                    type="button"
-                    onClick={abort}
-                    className="w-full rounded-lg border border-gray-300 px-4 py-2 text-xs font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
-                  >
-                    Cancel purchase
-                  </button>
-                )}
-
-                {status === "settling" && showMidSettlementWarning && (
-                  <div
-                    role="alert"
-                    className="space-y-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
-                  >
-                    <p className="font-semibold">Settlement is already in progress</p>
-                    <p>
-                      Closing this dialog will not reverse a signed USDC authorization. If you leave
-                      now, check your <strong>Purchases</strong> dashboard or{" "}
-                      <strong>Stellar Explorer</strong> before retrying so you do not pay twice.
-                    </p>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowMidSettlementWarning(false)}
-                        className="flex-1 rounded-md bg-amber-600 px-3 py-1.5 font-medium text-white hover:bg-amber-700"
-                      >
-                        Keep waiting
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleForceCloseMidSettlement}
-                        className="flex-1 rounded-md border border-amber-400 px-3 py-1.5 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-600 dark:text-amber-200 dark:hover:bg-amber-900/50"
-                      >
-                        Close anyway
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void buy(accessUrl)}
-                disabled={!walletAddress || isInFlight}
-                className="w-full rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                Pay {price} USDC
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* ── Settled (Success) ───────────────────────────────────────────── */}
-        {status === "settled" && result && (
-          <div className="space-y-4">
-            <div className="flex items-center gap-2 text-sm font-medium text-green-700 dark:text-green-400">
-              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-green-100 text-green-600 dark:bg-green-900/50">
-                ✓
-              </span>
-              Payment successful
             </div>
             <div className="flex justify-between gap-3">
               <dt className="text-gray-500 dark:text-gray-400">Pays to</dt>
@@ -255,51 +124,68 @@ export function BuyModal({
 
           {!walletAddress && (
             <p className="text-sm text-amber-600 dark:text-amber-400">
-              Connect your Freighter wallet to pay, or use Copy URL below.
+              Connect your Stellar wallet to pay, or use Copy URL below.
             </p>
           )}
 
-          {status === "paying" ? (
-            <div
-              role="status"
-              aria-busy="true"
-              className="flex items-center gap-3 text-sm text-gray-600 dark:text-gray-300"
-            >
-              <span className="h-5 w-5 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent" />
-              Approve in Freighter and wait for settlement…
+          {inFlightCopy ? (
+            <div className="space-y-3">
+              <div
+                role="status"
+                aria-busy="true"
+                data-phase={status}
+                className="flex items-center gap-3 text-sm text-gray-600 dark:text-gray-300"
+              >
+                <span className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent" />
+                <span>{inFlightCopy}</span>
+              </div>
+
+              {(status === "requesting_402" || status === "awaiting_signature") && (
+                <button
+                  type="button"
+                  onClick={abort}
+                  className="w-full rounded-lg border border-gray-300 px-4 py-2 text-xs font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
+                >
+                  Cancel purchase
+                </button>
+              )}
+
+              {status === "settling" && showMidSettlementWarning && (
+                <div
+                  role="alert"
+                  className="space-y-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+                >
+                  <p className="font-semibold">Settlement is already in progress</p>
+                  <p>
+                    Closing this dialog will not reverse a signed USDC authorization. If you leave
+                    now, check your <strong>Purchases</strong> dashboard or{" "}
+                    <strong>Stellar Explorer</strong> before retrying so you do not pay twice.
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowMidSettlementWarning(false)}
+                      className="flex-1 rounded-md bg-amber-600 px-3 py-1.5 font-medium text-white hover:bg-amber-700"
+                    >
+                      Keep waiting
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleForceCloseMidSettlement}
+                      className="flex-1 rounded-md border border-amber-400 px-3 py-1.5 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-600 dark:text-amber-200 dark:hover:bg-amber-900/50"
+                    >
+                      Close anyway
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <button
               type="button"
-              onClick={() => buy(accessUrl)}
-              disabled={!walletAddress}
-              className="w-full rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
-        {/* ── Failed (Error) ──────────────────────────────────────────────── */}
-        {status === "failed" && (
-          <div className="space-y-4">
-            <div
-              role="alert"
-              className="flex items-start gap-2 text-sm text-red-700 dark:text-red-400"
-            >
-              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-red-100 text-red-600 dark:bg-red-900/50">
-                ✕
-              </span>
-              <p>{error}</p>
-            </div>
-
-            {abortedMidSettlement && (
-              <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200">
-                <strong>Recovery guidance:</strong> Open the <strong>Purchases</strong> tab or check
-                your wallet history on Stellar Explorer first. Only retry if no USDC settlement
-                appears.
-              </div>
-            )}
-
-            <button
-              type="button"
               onClick={() => void buy(accessUrl)}
               disabled={!walletAddress || isInFlight}
-              className="w-full rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="w-full rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Pay {price} USDC
             </button>
@@ -307,8 +193,8 @@ export function BuyModal({
         </div>
       )}
 
-      {/* ── Success ─────────────────────────────────────────────────────── */}
-      {status === "success" && result && (
+      {/* ── Settled (Success) ───────────────────────────────────────────── */}
+      {status === "settled" && result && (
         <div className="space-y-4">
           <div className="flex items-center gap-2 text-sm font-medium text-green-700 dark:text-green-400">
             <span className="flex h-7 w-7 items-center justify-center rounded-full bg-green-100 text-green-600 dark:bg-green-900/50">
@@ -355,24 +241,34 @@ export function BuyModal({
         </div>
       )}
 
-      {/* ── Error ───────────────────────────────────────────────────────── */}
-      {status === "error" && (
+      {/* ── Failed (Error) ──────────────────────────────────────────────── */}
+      {status === "failed" && (
         <div className="space-y-4">
-          <div className="flex items-start gap-2 text-sm text-red-700 dark:text-red-400">
+          <div
+            role="alert"
+            className="flex items-start gap-2 text-sm text-red-700 dark:text-red-400"
+          >
             <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-red-100 text-red-600 dark:bg-red-900/50">
               ✕
             </span>
             <p>{error}</p>
           </div>
+
+          {abortedMidSettlement && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200">
+              <strong>Recovery guidance:</strong> Open the <strong>Purchases</strong> tab or check
+              your wallet history on Stellar Explorer first. Only retry if no USDC settlement
+              appears.
+            </div>
+          )}
+
           <button
             type="button"
-            onClick={() => buy(accessUrl)}
-            disabled={!walletAddress}
+            onClick={() => void buy(accessUrl)}
+            disabled={!walletAddress || isInFlight}
             className="w-full rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
-            onClick={() => onCopyUrl(accessUrl)}
-            className="w-full rounded-lg px-4 py-2 text-sm font-medium text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700"
           >
-            Try again
+            Pay {price} USDC
           </button>
         </div>
       )}
