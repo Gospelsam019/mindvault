@@ -15,6 +15,10 @@ extern crate alloc;
 mod anchor_status;
 mod attestation_hash;
 mod capability_version;
+mod dispute_escrow;
+mod bundle;
+mod fee_tiers;
+mod permit;
 mod role_events;
 pub use anchor_status::AnchorStatus;
 pub use attestation_hash::TaggedAttestationHash;
@@ -146,6 +150,11 @@ pub const RESOURCE_SCHEMA_VERSION: u32 = 6;
 /// [`PaymentReceipt`]. Stellar transaction hashes are 64 hex characters
 /// (32 bytes), but we allow up to 128 to accommodate future hash formats
 /// (e.g. a `sha256:` prefixed hex string).
+/// Domain tag prefixed to every creator-signed registration permit preimage
+/// (`register_with_permit`), so a signature over another message format can
+/// never be replayed as a permit.
+pub const PERMIT_DOMAIN_TAG: &str = "REGISTER_PERMIT";
+
 pub const MAX_TX_HASH_LEN: u32 = 128;
 
 /// Maximum byte length of a caller-assigned payment `receipt_id`.
@@ -175,6 +184,21 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("register", "creator"),
     ("register_with_hash", "creator"),
     ("register_with_memo", "creator"),
+    ("register_with_permit", "relayer + creator (Ed25519 permit)"),
+    ("get_permit_nonce", "—"),
+    ("get_payment_hold", "—"),
+    ("set_fee_tiers", "admin"),
+    ("get_fee_tiers", "—"),
+    ("get_creator_settled_volume", "—"),
+    ("get_effective_platform_fee_bps", "—"),
+    ("get_payment_fee_split", "—"),
+    ("create_bundle", "creator"),
+    ("update_bundle_price", "creator"),
+    ("delist_bundle", "creator"),
+    ("get_bundle", "—"),
+    ("is_bundle_purchasable", "—"),
+    ("record_bundle_payment", "settler + payer"),
+    ("get_bundle_payment", "—"),
     ("register_batch", "creator"),
     ("set_price", "creator"),
     ("set_price_many", "creator"),
@@ -417,6 +441,13 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
     (52, "AdminAlreadySet", "`bootstrap_dual_admin` was called after an admin was already set."),
     (53, "RecoveryAdminNotSet", "`recover_admin` was called but no recovery admin is configured."),
     (54, "InvalidRepairCursor", "`repair_index_chunk` received a cursor past the current `Count`, which would claim index slots the repair never wrote."),
+    (55, "PermitExpired", "`register_with_permit` was called after the permit's `deadline` (ledger timestamp)."),
+    (56, "InvalidPermitNonce", "`register_with_permit` nonce does not match the creator's current `get_permit_nonce` value (replay or stale permit)."),
+    (57, "PermitSignerMismatch", "`creator_public_key` does not match the Ed25519 key backing the `creator` account address."),
+    (58, "EscrowHeld", "`settle_payment` was called while the receipt is under an active dispute hold placed by `open_dispute`. The hold clears when the dispute is resolved in the creator's favour, when a buyer refund is recorded, or when it expires."),
+    (59, "InvalidFeeTiers", "`set_fee_tiers` rejected the table: more than `MAX_FEE_TIERS` (5) entries, a negative or non-ascending `min_volume` (duplicates included), a `fee_bps` that rises between tiers, or a `fee_bps` above `MAX_FEE_BPS` or the base `platform_fee_bps`."),
+    (60, "InvalidBundle", "`create_bundle` or `update_bundle_price` rejected the bundle: it has no members or more than `MAX_BUNDLE_ITEMS` (10), contains duplicate ids, lists a resource the creator does not own, or lists a resource that is not `Listed`."),
+    (61, "BundleNotPurchasable", "`record_bundle_payment` was called for a bundle that is delisted, or whose member is no longer `Listed` and owned by the bundle's creator (tombstoned, frozen, disputed, delisted, or transferred)."),
 ];
 
 /// Canonical list of every event topic this contract emits, paired with a
@@ -431,6 +462,14 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
 pub const EVENT_SCHEMA: &[(&str, &str)] = &[
     ("register", "Resource"),
     ("regmemo", "memo_hash: BytesN<32>"),
+    ("regpermt", "PermitRegistered { creator, relayer, nonce }"),
+    ("escrowhld", "EscrowHeldEvent { payment_id, resource_id, held_until }"),
+    ("escrowrel", "EscrowReleasedEvent { payment_id, resource_id, outcome }"),
+    ("setftier", "Vec<FeeTier { min_volume, fee_bps }>"),
+    ("bundlecr", "Bundle { bundle_id, creator, resource_ids, price, listed, created_at, updated_at }"),
+    ("bundleupd", "Bundle { bundle_id, creator, resource_ids, price, listed, created_at, updated_at }"),
+    ("bundledl", "Bundle { bundle_id, creator, resource_ids, price, listed, created_at, updated_at }"),
+    ("bundlepay", "BundlePayment { receipt_id, bundle_id, payer, creator, resource_ids, amount, tx_hash, split, recorded_at }"),
     (
         "setprice",
         "PriceUpdated { id, old_price, new_price, updater }",
@@ -1056,6 +1095,46 @@ pub enum AuxKey {
     /// Cumulative resale royalty capture audit summary for a resource. Value
     /// type: `ResaleRoyaltySummary`.
     ResaleRoyaltySummary(String),
+    /// Next expected nonce for creator-signed registration permits. Starts at
+    /// `0` and increases by one on every successful `register_with_permit`.
+    /// Value type: `u64`.
+    PermitNonce(Address),
+    /// Dispute hold on one `Escrowed` payment, placed by `open_dispute` and
+    /// cleared by `resolve_dispute`, a buyer refund, or expiry. Value type:
+    /// `dispute_escrow::PaymentHold`.
+    PaymentHold(String),
+    /// Every receipt id recorded for a resource, in recording order. Lets
+    /// `open_dispute` find the payments it must hold. Value type: `Vec<String>`.
+    ResourcePayments(String),
+    /// Volume-tier fee schedule, ascending by `min_volume`. Stored in instance
+    /// storage. Absent when no custom tiers are configured. Value type:
+    /// `Vec<fee_tiers::FeeTier>`.
+    FeeTiers,
+    /// Lifetime settled volume for a creator, in USDC base units. Incremented
+    /// by `settle_payment` and `record_bundle_payment`. Value type: `i128`.
+    SettledVolume(Address),
+    /// Fee split snapshotted when a payment is recorded, so later tier or fee
+    /// changes do not affect it. Value type: `FeeSplitPreview`.
+    PaymentFeeSplit(String),
+    /// Last bundle id issued by `create_bundle`. Stored in instance storage.
+    /// Value type: `u64`.
+    BundleCount,
+    /// A creator bundle, keyed by `bundle_id`. Value type: `bundle::Bundle`.
+    Bundle(u64),
+    /// Anchor for a bundle settlement, keyed by its `receipt_id`. Value type:
+    /// `bundle::BundlePayment`.
+    BundlePayment(String),
+}
+
+/// Payload of the `regpermt` event emitted by `register_with_permit`. Records
+/// which creator authorised the registration, which relayer submitted it, and
+/// the permit nonce it consumed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermitRegistered {
+    pub creator: Address,
+    pub relayer: Address,
+    pub nonce: u64,
 }
 
 /// Payload of every role grant/revoke event (`addverif`/`rmverif`,
@@ -1467,6 +1546,32 @@ pub enum Error {
     /// A `repair_index_chunk` cursor exceeded the current `Count`, which would
     /// claim index slots the repair never wrote.
     InvalidRepairCursor = 54,
+    /// `register_with_permit` deadline has passed (ledger timestamp is after
+    /// the permit's `deadline`).
+    PermitExpired = 55,
+    /// `register_with_permit` nonce does not match the creator's stored
+    /// `get_permit_nonce` value, so the permit was already used or is stale.
+    InvalidPermitNonce = 56,
+    /// `creator_public_key` does not match the Ed25519 key that backs the
+    /// `creator` account address.
+    PermitSignerMismatch = 57,
+    /// `settle_payment` was called while the receipt is under an active dispute
+    /// hold, so the creator's payout cannot be released until the dispute is
+    /// resolved or the hold expires.
+    EscrowHeld = 58,
+    /// `set_fee_tiers` rejected the table: more than `MAX_FEE_TIERS` entries,
+    /// a negative or non-ascending `min_volume` (including duplicates), a
+    /// `fee_bps` that rises between tiers, or a `fee_bps` above the global cap
+    /// or the base platform fee.
+    InvalidFeeTiers = 59,
+    /// A bundle has no members, more than `MAX_BUNDLE_ITEMS`, duplicate
+    /// members, a member that is not the creator's, or a member that is not
+    /// `Listed`.
+    InvalidBundle = 60,
+    /// The bundle is delisted, or a member is no longer `Listed` and owned by
+    /// the bundle's creator (tombstoned, frozen, disputed, delisted, or
+    /// transferred), so it cannot be purchased.
+    BundleNotPurchasable = 61,
 }
 
 mod admin_nomination_cancel;
@@ -1503,6 +1608,100 @@ impl VaultRegistry {
     ) -> Result<(), Error> {
         creator.require_auth();
         Self::register_internal(env, creator, id, price, metadata, tags, None, None)
+    }
+
+    /// Register a resource on behalf of a creator who signed the registration
+    /// off-chain (gas-sponsored or relayer-submitted flow).
+    ///
+    /// `relayer` must authorise the transaction and pays the fee; `creator` does
+    /// not sign the transaction. Instead `signature` is a 64-byte Ed25519
+    /// signature by `creator_public_key` over the domain-separated preimage
+    /// described in `permit.rs`: the network id, this contract's address, the
+    /// `REGISTER_PERMIT` tag, `creator_public_key`, `nonce`, `deadline`, and a
+    /// SHA-256 digest of `(id, price, metadata, tags)`.
+    ///
+    /// Errors deterministically:
+    /// - [`Error::PermitSignerMismatch`] — `creator_public_key` is not the key
+    ///   behind the `creator` account address
+    /// - [`Error::InvalidPermitNonce`] — `nonce` is not the creator's current
+    ///   permit nonce (replayed or stale permit)
+    /// - [`Error::PermitExpired`] — ledger timestamp is after `deadline`
+    /// - a signature that does not verify traps (the invocation reverts)
+    /// - all validation errors of `register`, plus [`Error::ContractPaused`]
+    ///
+    /// On success the nonce is incremented, so each permit is single-use, and
+    /// the resource is registered under `creator`. Emits `register` followed by
+    /// `regpermt` (`PermitRegistered`).
+    pub fn register_with_permit(
+        env: Env,
+        relayer: Address,
+        creator: Address,
+        creator_public_key: BytesN<32>,
+        id: String,
+        price: i128,
+        metadata: String,
+        tags: Vec<String>,
+        nonce: u64,
+        deadline: u64,
+        signature: BytesN<64>,
+    ) -> Result<(), Error> {
+        relayer.require_auth();
+        Self::require_not_paused(&env)?;
+
+        let bound_key = permit::account_key(&env, &creator)?;
+        if bound_key != creator_public_key {
+            return Err(Error::PermitSignerMismatch);
+        }
+
+        let nonce_key = AuxKey::PermitNonce(creator.clone());
+        let expected: u64 = env.storage().persistent().get(&nonce_key).unwrap_or(0);
+        if nonce != expected {
+            return Err(Error::InvalidPermitNonce);
+        }
+        let next = expected.checked_add(1).ok_or(Error::InvalidPermitNonce)?;
+
+        let payload = permit::payload_hash(&env, &id, price, &metadata, &tags);
+        permit::verify(
+            &env,
+            &creator_public_key,
+            nonce,
+            deadline,
+            &payload,
+            &signature,
+        )?;
+
+        env.storage().persistent().set(&nonce_key, &next);
+        Self::bump_persistent(&env, &nonce_key);
+
+        Self::register_internal(
+            env.clone(),
+            creator.clone(),
+            id,
+            price,
+            metadata,
+            tags,
+            None,
+            None,
+        )?;
+        env.events().publish(
+            (symbol_short!("regpermt"), creator.clone()),
+            PermitRegistered {
+                creator,
+                relayer,
+                nonce,
+            },
+        );
+        Ok(())
+    }
+
+    /// Next expected `register_with_permit` nonce for `creator`. `0` if the
+    /// creator has never used a permit.
+    pub fn get_permit_nonce(env: Env, creator: Address) -> u64 {
+        let key = AuxKey::PermitNonce(creator);
+        if env.storage().persistent().has(&key) {
+            Self::bump_persistent(&env, &key);
+        }
+        env.storage().persistent().get(&key).unwrap_or(0)
     }
 
     /// Register a new resource together with an optional immutable digest of
@@ -2464,6 +2663,7 @@ impl VaultRegistry {
         ) {
             return Err(Error::InvalidLifecycleTransition);
         }
+        dispute_escrow::open_holds(&env, &id);
         Self::transition_state(&env, &mut resource, ResourceState::Disputed);
         Ok(())
     }
@@ -2486,6 +2686,15 @@ impl VaultRegistry {
             )
         {
             return Err(Error::InvalidLifecycleTransition);
+        }
+        match state {
+            ResourceState::Listed => dispute_escrow::release_all(
+                &env,
+                &id,
+                dispute_escrow::EscrowOutcome::CreatorReleased,
+            ),
+            ResourceState::Delisted => dispute_escrow::enable_buyer_refunds(&env, &id),
+            _ => {}
         }
         Self::transition_state(&env, &mut resource, state);
         Ok(())
@@ -3936,6 +4145,149 @@ impl VaultRegistry {
         env.storage().instance().get(&DataKey::FeeConfig)
     }
 
+    /// Replace the volume-tier fee schedule. Admin only. Pass an empty vector to
+    /// clear the schedule, so every creator pays the base rate again.
+    ///
+    /// Tiers must be strictly ascending by `min_volume`, with non-increasing
+    /// `fee_bps` that never exceeds the base `platform_fee_bps` (see
+    /// `fee_tiers`). Requires `set_fee_config` to have been called first.
+    ///
+    /// Errors: `FeeConfigNotSet`, `InvalidFeeTiers`, `ContractPaused`,
+    /// `AdminNotSet`. Emits `setftier` with the new table.
+    pub fn set_fee_tiers(env: Env, tiers: Vec<fee_tiers::FeeTier>) -> Result<(), Error> {
+        let admin = Self::require_admin(&env)?;
+        admin.require_auth();
+        Self::require_not_paused(&env)?;
+        let config = env
+            .storage()
+            .instance()
+            .get::<DataKey, FeeConfig>(&DataKey::FeeConfig)
+            .ok_or(Error::FeeConfigNotSet)?;
+        fee_tiers::validate(&tiers, config.platform_fee_bps)?;
+        env.storage().instance().set(&AuxKey::FeeTiers, &tiers);
+        Self::bump_instance(&env);
+        env.events().publish((symbol_short!("setftier"),), tiers);
+        Ok(())
+    }
+
+    /// The configured volume-tier schedule, ascending by `min_volume`. Empty
+    /// when no custom tiers are set.
+    pub fn get_fee_tiers(env: Env) -> Vec<fee_tiers::FeeTier> {
+        fee_tiers::tiers(&env)
+    }
+
+    /// Lifetime settled volume for `creator`, in USDC base units. This is the
+    /// value compared against the tier thresholds.
+    pub fn get_creator_settled_volume(env: Env, creator: Address) -> i128 {
+        fee_tiers::settled_volume(&env, &creator)
+    }
+
+    /// Platform fee rate, in basis points, that applies to `creator`'s next
+    /// sale. Equals the base `platform_fee_bps` when no tier applies.
+    pub fn get_effective_platform_fee_bps(env: Env, creator: Address) -> u32 {
+        fee_tiers::effective_platform_bps(&env, &creator)
+    }
+
+    /// Fee split snapshotted when `receipt_id` was recorded, or `None` for an
+    /// unknown receipt.
+    pub fn get_payment_fee_split(
+        env: Env,
+        receipt_id: String,
+    ) -> Option<fee_split_preview::FeeSplitPreview> {
+        env.storage()
+            .persistent()
+            .get(&AuxKey::PaymentFeeSplit(receipt_id))
+    }
+
+    /// Create a bundle of the creator's own listed resources sold at
+    /// `bundle_price` in one atomic settlement. Returns the new `bundle_id`
+    /// (ids start at 1).
+    ///
+    /// `resource_ids` must hold 1 to `MAX_BUNDLE_ITEMS` distinct ids. Every
+    /// member must be owned by `creator` and `Listed`. Errors: `InvalidBundle`,
+    /// `Unauthorized`, `NotFound`, `InvalidPrice`, `PriceExceedsMax`.
+    /// Emits `bundlecr`.
+    pub fn create_bundle(
+        env: Env,
+        creator: Address,
+        resource_ids: Vec<String>,
+        bundle_price: i128,
+    ) -> Result<u64, Error> {
+        creator.require_auth();
+        Self::require_not_paused(&env)?;
+        bundle::create(&env, &creator, resource_ids, bundle_price)
+    }
+
+    /// Change a bundle's price. Only the bundle's creator may call this.
+    /// Emits `bundleupd`.
+    pub fn update_bundle_price(
+        env: Env,
+        creator: Address,
+        bundle_id: u64,
+        price: i128,
+    ) -> Result<(), Error> {
+        creator.require_auth();
+        Self::require_not_paused(&env)?;
+        bundle::update_price(&env, &creator, bundle_id, price)
+    }
+
+    /// Take a bundle off sale. Only the bundle's creator may call this.
+    /// Emits `bundledl`.
+    pub fn delist_bundle(env: Env, creator: Address, bundle_id: u64) -> Result<(), Error> {
+        creator.require_auth();
+        Self::require_not_paused(&env)?;
+        bundle::delist(&env, &creator, bundle_id)
+    }
+
+    /// Read a bundle. Errors `NotFound` for an unknown id.
+    pub fn get_bundle(env: Env, bundle_id: u64) -> Result<bundle::Bundle, Error> {
+        bundle::get(&env, bundle_id)
+    }
+
+    /// Whether a bundle can be bought right now: it is listed, and every member
+    /// is still `Listed` and owned by the bundle's creator.
+    pub fn is_bundle_purchasable(env: Env, bundle_id: u64) -> Result<bool, Error> {
+        let bundle = bundle::get(&env, bundle_id)?;
+        Ok(bundle::is_purchasable(&env, &bundle))
+    }
+
+    /// Record one atomic settlement for a bundle, covering all its members
+    /// with one receipt and one fee split. The settler role is required, like
+    /// `record_payment`. The receipt is settled on recording and counts toward
+    /// the creator's settled volume.
+    ///
+    /// Errors: `NotSettler`, `BundleNotPurchasable`, `PaymentAmountMismatch`,
+    /// `ReceiptAlreadyExists`, `DuplicateTxHash`, `InvalidReceiptId`,
+    /// `InvalidTxHash`, `InvalidPaymentAmount`, or `ContractPaused` (global or
+    /// payment-scope pause). Emits `bundlepay`.
+    pub fn record_bundle_payment(
+        env: Env,
+        settler: Address,
+        receipt_id: String,
+        bundle_id: u64,
+        payer: Address,
+        amount: i128,
+        tx_hash: String,
+    ) -> Result<bundle::BundlePayment, Error> {
+        settler.require_auth();
+        if !Self::is_settler(env.clone(), settler) {
+            return Err(Error::NotSettler);
+        }
+        payer.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_not_payments_paused(&env)?;
+        Self::validate_receipt_id(&receipt_id)?;
+        Self::validate_payment_amount(amount)?;
+        Self::validate_tx_hash(&tx_hash)?;
+        bundle::record_payment(&env, receipt_id, bundle_id, payer, amount, tx_hash)
+    }
+
+    /// Read the anchor for a bundle settlement, or `None` for an unknown
+    /// `receipt_id`.
+    pub fn get_bundle_payment(env: Env, receipt_id: String) -> Option<bundle::BundlePayment> {
+        bundle::get_payment(&env, receipt_id)
+    }
+
     /// Update only the fee recipient address without changing fee rates.
     /// Only the admin may call this. Errors `AdminNotSet` if no admin has been
     /// set yet, or `FeeConfigNotSet` if `set_fee_config` has never been called.
@@ -4017,9 +4369,10 @@ impl VaultRegistry {
         amount: i128,
     ) -> Result<FeeSplitPreview, Error> {
         Self::validate_resource_id(&resource_id)?;
-        Self::load(&env, &resource_id)?;
+        let resource = Self::load(&env, &resource_id)?;
         let disabled = Self::royalty_opt_out(&env, &resource_id);
-        fee_split_preview::compute_with_royalty(&env, amount, !disabled)
+        let platform_bps = fee_tiers::effective_platform_bps(&env, &resource.creator);
+        fee_split_preview::compute_for_creator(&env, amount, !disabled, Some(platform_bps))
     }
 
     fn royalty_opt_out(env: &Env, resource_id: &String) -> bool {
@@ -4326,9 +4679,18 @@ impl VaultRegistry {
             return Err(Error::InvalidPaymentTransition);
         }
 
+        dispute_escrow::require_no_active_hold(&env, &receipt_id)?;
+
         receipt.state = PaymentState::Settled;
         env.storage().persistent().set(&receipt_key, &receipt);
         Self::bump_persistent(&env, &receipt_key);
+        if let Some(creator) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::PaymentRecipient(receipt_id.clone()))
+        {
+            fee_tiers::add_settled_volume(&env, &creator, receipt.amount);
+        }
 
         let deadline = env
             .ledger()
@@ -4345,6 +4707,14 @@ impl VaultRegistry {
         env.events()
             .publish((symbol_short!("settle"), receipt_id), receipt);
         Ok(())
+    }
+
+    /// Read the dispute hold on a payment receipt, or `None` if it has none.
+    /// An expired hold is still returned until settlement clears it.
+    pub fn get_payment_hold(env: Env, receipt_id: String) -> Option<dispute_escrow::PaymentHold> {
+        env.storage()
+            .persistent()
+            .get(&AuxKey::PaymentHold(receipt_id))
     }
 
     /// Fetch a payment receipt by its `receipt_id`. Errors `NotFound` when no
@@ -5743,7 +6113,11 @@ impl VaultRegistry {
         }
 
         let payment = Self::get_payment(env.clone(), payment_receipt_id.clone())?;
-        if payment.state != PaymentState::Settled {
+        // An escrowed payment is refundable only once a dispute on its resource
+        // has been resolved in the buyer's favour (see `dispute_escrow`).
+        let escrow_refund = payment.state == PaymentState::Escrowed
+            && dispute_escrow::buyer_refund_allowed(env, &payment_receipt_id);
+        if payment.state != PaymentState::Settled && !escrow_refund {
             return Err(Error::InvalidPaymentTransition);
         }
         if recipient != payment.payer {
@@ -5789,6 +6163,10 @@ impl VaultRegistry {
             .checked_add(amount)
             .ok_or(Error::PaymentAmountMismatch)?;
         let remaining_balance = payment.amount.saturating_sub(next_refunded);
+
+        if escrow_refund {
+            dispute_escrow::release_after_refund(env, &payment_receipt_id, &payment.resource_id);
+        }
 
         let refund = RefundReceipt {
             refund_id: refund_id.clone(),
@@ -5955,6 +6333,20 @@ impl VaultRegistry {
             ledger: env.ledger().sequence(),
         };
 
+        // Snapshot the fee split at the creator's current tier, so the fee on
+        // this payment is fixed when it is recorded.
+        let royalty_enabled = !Self::royalty_opt_out(env, &resource_id);
+        let platform_bps = fee_tiers::effective_platform_bps(env, &resource.creator);
+        let split = fee_split_preview::compute_for_creator(
+            env,
+            amount,
+            royalty_enabled,
+            Some(platform_bps),
+        )?;
+        let split_key = AuxKey::PaymentFeeSplit(receipt_id.clone());
+        env.storage().persistent().set(&split_key, &split);
+        Self::bump_persistent(env, &split_key);
+
         env.storage().persistent().set(&receipt_key, &receipt);
         Self::bump_persistent(env, &receipt_key);
 
@@ -5984,6 +6376,8 @@ impl VaultRegistry {
         buyer_payments.push_back(receipt_id.clone());
         env.storage().persistent().set(&buyer_key, &buyer_payments);
         Self::bump_persistent(env, &buyer_key);
+
+        dispute_escrow::index_payment(env, &resource_id, &receipt_id);
 
         let buyer_res_key = DataKey::BuyerResourcePayments(payer, resource_id);
         let mut buyer_res_payments: Vec<String> = env

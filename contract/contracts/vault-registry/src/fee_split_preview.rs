@@ -40,6 +40,20 @@ pub(crate) fn compute_with_royalty(
     amount: i128,
     include_royalty: bool,
 ) -> Result<FeeSplitPreview, Error> {
+    compute_for_creator(env, amount, include_royalty, None)
+}
+
+/// Calculate a fee split with an explicit platform fee rate.
+///
+/// `platform_bps_override` replaces the configured `FeeConfig.platform_fee_bps`
+/// for this calculation. It is used for the creator's volume-tier rate (see
+/// `fee_tiers`). `None` keeps the configured base rate.
+pub(crate) fn compute_for_creator(
+    env: &Env,
+    amount: i128,
+    include_royalty: bool,
+    platform_bps_override: Option<u32>,
+) -> Result<FeeSplitPreview, Error> {
     if amount <= 0 {
         return Err(Error::InvalidPrice);
     }
@@ -62,8 +76,8 @@ pub(crate) fn compute_with_royalty(
 
     let (raw_platform_fee, royalty_fee) = match fee_config {
         Some(ref config) => {
-            let pf = amount.saturating_mul(i128::from(config.platform_fee_bps))
-                / i128::from(FEE_BPS_DENOM);
+            let platform_bps = platform_bps_override.unwrap_or(config.platform_fee_bps);
+            let pf = amount.saturating_mul(i128::from(platform_bps)) / i128::from(FEE_BPS_DENOM);
             let rf = if include_royalty {
                 amount.saturating_mul(i128::from(config.royalty_bps)) / i128::from(FEE_BPS_DENOM)
             } else {
