@@ -51,6 +51,10 @@ pub const MAX_TERMS_HASH_LEN: u32 = 64;
 /// Max number of redundant metadata pointers (e.g. IPFS + Arweave + hosted)
 /// a resource may carry via `set_metadata_pointers`.
 pub const MAX_METADATA_POINTERS: u32 = 4;
+
+/// Maximum number of metadata revisions retained per resource. The log is a
+/// bounded ring: once full, appending evicts the oldest revision (#410).
+pub const MAX_METADATA_REVISIONS: u32 = 10;
 /// Domain separator prefixed to every preimage hashed by
 /// `compute_attestation_hash`, so the digest can never collide with a hash
 /// computed for another purpose over the same bytes.
@@ -572,6 +576,43 @@ pub struct RegistryInfo {
     pub role_capability_version: u32,
 }
 
+/// Single read-only snapshot of deployment, governance, and catalog state,
+/// returned by [`VaultRegistry::registry_diagnostics`]. Every field is the
+/// same value its dedicated getter returns at the time of the call.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegistryDiagnostics {
+    /// `REGISTRY_NAME` (same as `registry_info().name`).
+    pub name: String,
+    /// `CARGO_PKG_VERSION` at build time (same as `registry_info().version`).
+    pub version: String,
+    /// `RESOURCE_SCHEMA_VERSION` (same as `resource_schema_version()`).
+    pub resource_schema_version: u32,
+    /// `ROLE_CAPABILITY_VERSION` (same as `registry_info().role_capability_version`).
+    pub role_capability_version: u32,
+    /// Stored network identifier, or `None` if `initialize_network` has not run
+    /// (same as `network_id()` on success).
+    pub network_id: Option<BytesN<32>>,
+    /// Global pause flag (same as `is_paused()`).
+    pub is_paused: bool,
+    /// Active scheduled pause deadline (same as `pause_until()`).
+    pub pause_until: Option<u64>,
+    /// Payment-scope pause flag (same as `is_payments_paused()`).
+    pub is_payments_paused: bool,
+    /// Registry fee configuration (same as `get_fee_config()`).
+    pub fee_config: Option<FeeConfig>,
+    /// Fee destination configuration (same as `get_fee_destination()`).
+    pub fee_destination: FeeDestinationConfig,
+    /// Pending admin nomination (same as `pending_admin()`).
+    pub pending_admin: Option<Address>,
+    /// Pending admin nomination expiry ledger (same as `pending_admin_expiry()`).
+    pub pending_admin_expiry: Option<u32>,
+    /// Total registered resources (same as `count()`).
+    pub count: u32,
+    /// Resources currently Listed (same as `listed_count()`).
+    pub listed_count: u32,
+}
+
 /// Compact version struct returned by [`VaultRegistry::contract_version`].
 ///
 /// Deployment scripts and upgrade tooling should call `contract_version`
@@ -1000,6 +1041,10 @@ pub enum DataKey {
     /// Redundant metadata pointers set via `set_metadata_pointers`. The
     /// entry at `primary` always mirrors `Resource.metadata`.
     MetadataPointers(String),
+    /// Bounded, oldest-first log of [`MetadataRevision`] entries for a resource
+    /// (at most `MAX_METADATA_REVISIONS`). Written by `update_metadata` and by
+    /// `set_metadata_pointers` when the primary pointer changes.
+    MetadataRevisions(String),
     /// Optional recovery admin set via `bootstrap_dual_admin` or
     /// `set_recovery_admin`; may call `recover_admin` if the admin key is lost.
     RecoveryAdmin,
@@ -1079,6 +1124,22 @@ pub struct RoleChange {
 pub struct MetadataPointers {
     pub pointers: Vec<String>,
     pub primary: u32,
+}
+
+/// One immutable entry in a resource's metadata provenance log (#410). Written
+/// each time the primary metadata pointer changes, so buyers and auditors can
+/// verify earlier content versions on-chain without trusting an indexer.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataRevision {
+    /// Monotonic per-resource revision number, starting at 1.
+    pub revision: u32,
+    /// `Resource.content_hash` at the time of this revision.
+    pub content_hash: Option<String>,
+    /// SHA-256 digest of the metadata pointer this revision established.
+    pub metadata_uri_hash: BytesN<32>,
+    /// Ledger timestamp (seconds) when this revision was written.
+    pub ledger_ts: u64,
 }
 
 /// Event data emitted when a resource's metadata pointer is updated.
@@ -1765,6 +1826,7 @@ impl VaultRegistry {
         let old_metadata = resource.metadata.clone();
         resource.metadata = metadata.clone();
         Self::save(&env, &mut resource);
+        Self::append_metadata_revision(&env, &id, &resource, &metadata)?;
         // A new primary pointer invalidates any previously published mirrors.
         env.storage()
             .persistent()
@@ -1849,6 +1911,7 @@ impl VaultRegistry {
             let old_metadata = resource.metadata.clone();
             resource.metadata = primary_pointer.clone();
             Self::save(&env, &mut resource);
+            Self::append_metadata_revision(&env, &id, &resource, &primary_pointer)?;
             env.events().publish(
                 (symbol_short!("updmeta"), id.clone()),
                 MetadataUpdateEvent {
@@ -1867,6 +1930,40 @@ impl VaultRegistry {
         Self::bump_persistent(&env, &key);
         env.events().publish((symbol_short!("setptrs"), id), record);
         Ok(())
+    }
+
+    /// Return up to `limit` metadata revisions for `id`, newest first. `limit`
+    /// is capped at `MAX_METADATA_REVISIONS`; the log never holds more. Errors
+    /// `InvalidResourceId` / `NotFound` like `get`, and remains readable while
+    /// the registry is paused.
+    pub fn get_metadata_history(
+        env: Env,
+        id: String,
+        limit: u32,
+    ) -> Result<Vec<MetadataRevision>, Error> {
+        Self::validate_resource_id(&id)?;
+        let _ = Self::load(&env, &id)?;
+        let key = DataKey::MetadataRevisions(id);
+        let log: Vec<MetadataRevision> = match env.storage().persistent().get(&key) {
+            Some(log) => {
+                Self::bump_persistent(&env, &key);
+                log
+            }
+            None => Vec::new(&env),
+        };
+
+        let total = log.len();
+        let take = limit.min(MAX_METADATA_REVISIONS).min(total);
+        let mut out = Vec::new(&env);
+        let mut index = total;
+        let stop = total - take;
+        while index > stop {
+            index -= 1;
+            if let Some(revision) = log.get(index) {
+                out.push_back(revision);
+            }
+        }
+        Ok(out)
     }
 
     /// Return all metadata pointers for a resource together with the preferred
@@ -2075,7 +2172,8 @@ impl VaultRegistry {
     ) -> String {
         let id_bytes = Self::string_bytes(&id);
         let mut preimage = Bytes::from_slice(&env, ATTESTATION_HASH_DOMAIN.as_bytes());
-        preimage.extend_from_array(&(id_bytes.len() as u32).to_be_bytes());
+        let id_len = u32::try_from(id_bytes.len()).expect("contract id length fits in u32");
+        preimage.extend_from_array(&id_len.to_be_bytes());
         preimage.extend_from_slice(&id_bytes);
         preimage.extend_from_array(&(status as u32).to_be_bytes());
         preimage.append(&document_hash.into());
@@ -2299,7 +2397,7 @@ impl VaultRegistry {
             &previous_owner,
             &new_creator,
             basis_price,
-        );
+        )?;
         Ok(())
     }
 
@@ -2358,7 +2456,7 @@ impl VaultRegistry {
             &previous_owner,
             &pending_owner,
             basis_price,
-        );
+        )?;
         Ok(())
     }
 
@@ -3217,6 +3315,30 @@ impl VaultRegistry {
             resource_schema_version: RESOURCE_SCHEMA_VERSION,
             network_id: env.ledger().network_id(),
             role_capability_version: ROLE_CAPABILITY_VERSION,
+        }
+    }
+
+    /// Read every deployment and governance value a monitor or preflight tool
+    /// needs in one call: identity, pause states, fee configuration, pending
+    /// admin nomination, and catalog counts. Each field is produced by the same
+    /// getter it mirrors, so the snapshot cannot drift from the individual reads.
+    pub fn registry_diagnostics(env: Env) -> RegistryDiagnostics {
+        let info = Self::registry_info(env.clone());
+        RegistryDiagnostics {
+            name: info.name,
+            version: info.version,
+            resource_schema_version: info.resource_schema_version,
+            role_capability_version: info.role_capability_version,
+            network_id: Self::network_id(env.clone()).ok(),
+            is_paused: Self::is_paused(env.clone()),
+            pause_until: Self::pause_until(env.clone()),
+            is_payments_paused: Self::is_payments_paused(env.clone()),
+            fee_config: Self::get_fee_config(env.clone()),
+            fee_destination: Self::get_fee_destination(env.clone()),
+            pending_admin: Self::pending_admin(env.clone()),
+            pending_admin_expiry: Self::pending_admin_expiry(env.clone()),
+            count: Self::count(env.clone()),
+            listed_count: Self::listed_count(env.clone()),
         }
     }
 
@@ -5668,7 +5790,7 @@ impl VaultRegistry {
             &previous_owner,
             &new_creator,
             basis_price,
-        );
+        )?;
 
         // Emit the terms-aware event for callers that need the full context.
         env.events().publish(
@@ -6224,7 +6346,7 @@ impl VaultRegistry {
             .unwrap_or(0);
         let next = if delta > 0 {
             current
-                .checked_add(delta as u32)
+                .checked_add(delta.unsigned_abs())
                 .expect("listed count overflow")
         } else {
             current
@@ -6287,6 +6409,58 @@ impl VaultRegistry {
         env.storage()
             .persistent()
             .extend_ttl(key, LIFETIME_THRESHOLD, BUMP_AMOUNT);
+    }
+
+    /// Append an immutable revision for the metadata pointer `metadata` that was
+    /// just written to `resource`. Once the log holds `MAX_METADATA_REVISIONS`
+    /// entries, the oldest is evicted (ring-buffer behaviour).
+    fn append_metadata_revision(
+        env: &Env,
+        id: &String,
+        resource: &Resource,
+        metadata: &String,
+    ) -> Result<(), Error> {
+        let key = DataKey::MetadataRevisions(id.clone());
+        let log: Vec<MetadataRevision> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(Vec::new(env));
+
+        let next_revision = if log.is_empty() {
+            1
+        } else {
+            let last = log
+                .get(log.len() - 1)
+                .ok_or(Error::CountOverflow)?;
+            last.revision
+                .checked_add(1)
+                .ok_or(Error::CountOverflow)?
+        };
+
+        let digest = env
+            .crypto()
+            .sha256(&Bytes::from_slice(env, &Self::string_bytes(metadata)));
+        let entry = MetadataRevision {
+            revision: next_revision,
+            content_hash: resource.content_hash.clone(),
+            metadata_uri_hash: BytesN::from_array(env, &digest.to_array()),
+            ledger_ts: env.ledger().timestamp(),
+        };
+
+        // Keep only the newest `MAX_METADATA_REVISIONS - 1` existing entries so
+        // that appending `entry` leaves the log at the cap.
+        let keep_from = (log.len() + 1).saturating_sub(MAX_METADATA_REVISIONS);
+        let mut bounded: Vec<MetadataRevision> = Vec::new(env);
+        for index in keep_from..log.len() {
+            if let Some(revision) = log.get(index) {
+                bounded.push_back(revision);
+            }
+        }
+        bounded.push_back(entry);
+        env.storage().persistent().set(&key, &bounded);
+        Self::bump_persistent(env, &key);
+        Ok(())
     }
 
     fn bump_instance(env: &Env) {
@@ -6491,7 +6665,7 @@ impl VaultRegistry {
         let current = Self::creator_listed(env, creator);
         let next = if delta > 0 {
             current
-                .checked_add(delta as u32)
+                .checked_add(delta.unsigned_abs())
                 .expect("creator listed count overflow")
         } else {
             current
