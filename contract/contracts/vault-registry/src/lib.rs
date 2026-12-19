@@ -15,10 +15,15 @@ extern crate alloc;
 mod anchor_status;
 mod attestation_hash;
 mod capability_version;
+mod governance;
 mod role_events;
 pub use anchor_status::AnchorStatus;
 pub use attestation_hash::TaggedAttestationHash;
 pub use capability_version::ROLE_CAPABILITY_VERSION;
+pub use governance::{
+    AdminAction, AdminProposal, GovernanceConfig, MAX_GOVERNANCE_SIGNERS,
+    MAX_PROPOSAL_TTL_LEDGERS,
+};
 pub use role_events::RoleRotation;
 
 use soroban_sdk::{
@@ -267,6 +272,14 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("recover_admin", "recovery admin"),
     ("set_paused", "admin"),
     ("set_paused_until", "admin"),
+    ("enable_governance", "admin"),
+    ("governance_config", "—"),
+    ("get_admin_proposal", "—"),
+    ("propose_admin_action", "governance signer"),
+    ("approve_admin_action", "governance signer"),
+    ("revoke_approval", "governance signer"),
+    ("execute_admin_action", "governance signer"),
+    ("upgrade_wasm", "admin"),
     ("is_paused", "—"),
     ("pause_until", "—"),
     ("set_payments_paused", "admin"),
@@ -417,6 +430,17 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
     (52, "AdminAlreadySet", "`bootstrap_dual_admin` was called after an admin was already set."),
     (53, "RecoveryAdminNotSet", "`recover_admin` was called but no recovery admin is configured."),
     (54, "InvalidRepairCursor", "`repair_index_chunk` received a cursor past the current `Count`, which would claim index slots the repair never wrote."),
+    (55, "GovernanceNotEnabled", "A governance call was made while M-of-N governance is disabled."),
+    (56, "GovernanceAlreadyEnabled", "`enable_governance` was called while governance is already enabled."),
+    (57, "InvalidGovernanceConfig", "The governance config has a bad threshold, too many or duplicate signers, or an invalid proposal TTL."),
+    (58, "NotGovernanceSigner", "The caller is not a current governance signer."),
+    (59, "ProposalNotFound", "No admin proposal exists with the supplied id."),
+    (60, "ProposalExpired", "The admin proposal reached its expiry ledger before execution."),
+    (61, "ProposalAlreadyExecuted", "The admin proposal was already executed."),
+    (62, "DuplicateApproval", "The signer has already approved this admin proposal."),
+    (63, "ApprovalNotFound", "The signer has no approval on this admin proposal to revoke."),
+    (64, "ThresholdNotMet", "The admin proposal has fewer valid approvals than the governance threshold."),
+    (65, "MultisigRequired", "A gated admin action was called directly while governance is enabled; use `propose_admin_action`."),
 ];
 
 /// Canonical list of every event topic this contract emits, paired with a
@@ -490,6 +514,12 @@ pub const EVENT_SCHEMA: &[(&str, &str)] = &[
     ("addsettlr", "RoleChange { admin, target, granted: true }"),
     ("rmsettlr", "RoleChange { admin, target, granted: false }"),
     ("pause", "(paused: bool, admin: Address)"),
+    ("gcfg", "(action: Symbol, threshold: u32, signers: u32)"),
+    ("gprop", "(proposal_id: u64, proposer: Address)"),
+    ("gappr", "(proposal_id: u64, signer: Address)"),
+    ("grevk", "(proposal_id: u64, signer: Address)"),
+    ("gexec", "(proposal_id: u64, caller: Address)"),
+    ("upgrade", "(admin: Address, wasm_hash: BytesN<32>)"),
     ("pause_until", "(pause_until: u64, admin: Address)"),
     ("paypause", "(paused: bool, admin: Address)"),
     (
@@ -1467,6 +1497,30 @@ pub enum Error {
     /// A `repair_index_chunk` cursor exceeded the current `Count`, which would
     /// claim index slots the repair never wrote.
     InvalidRepairCursor = 54,
+    /// A governance call was made while multi-signature governance is disabled.
+    GovernanceNotEnabled = 55,
+    /// `enable_governance` was called while governance is already enabled.
+    GovernanceAlreadyEnabled = 56,
+    /// The governance config has a zero or out-of-range threshold, too many or
+    /// duplicate signers, or an invalid proposal TTL.
+    InvalidGovernanceConfig = 57,
+    /// The caller is not a current governance signer.
+    NotGovernanceSigner = 58,
+    /// No proposal exists with the supplied id.
+    ProposalNotFound = 59,
+    /// The proposal reached its expiry ledger before it was executed.
+    ProposalExpired = 60,
+    /// The proposal was already executed.
+    ProposalAlreadyExecuted = 61,
+    /// The signer has already approved this proposal.
+    DuplicateApproval = 62,
+    /// The signer has no approval on this proposal to revoke.
+    ApprovalNotFound = 63,
+    /// The proposal has fewer valid approvals than the governance threshold.
+    ThresholdNotMet = 64,
+    /// A gated admin action was called directly while governance is enabled;
+    /// it must go through `propose_admin_action`.
+    MultisigRequired = 65,
 }
 
 mod admin_nomination_cancel;
@@ -3537,6 +3591,99 @@ impl VaultRegistry {
         Ok(())
     }
 
+    /// Turn on M-of-N governance (#416). Only the admin may call this, and only
+    /// while governance is disabled. Validates `threshold <= signers.len()`,
+    /// unique signers, and the proposal TTL. Emits `gcfg`.
+    pub fn enable_governance(env: Env, config: GovernanceConfig) -> Result<(), Error> {
+        let admin = Self::require_admin(&env)?;
+        admin.require_auth();
+        governance::enable(&env, config)?;
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// The active governance configuration, or `None` when governance is
+    /// disabled.
+    pub fn governance_config(env: Env) -> Option<GovernanceConfig> {
+        governance::load_config(&env)
+    }
+
+    /// Look up an admin proposal by id.
+    pub fn get_admin_proposal(env: Env, proposal_id: u64) -> Option<AdminProposal> {
+        governance::get_proposal(&env, proposal_id)
+    }
+
+    /// Open a proposal for `action`. The proposer must be a governance signer
+    /// and their approval is recorded automatically. Returns the proposal id
+    /// and emits `gprop`.
+    pub fn propose_admin_action(
+        env: Env,
+        proposer: Address,
+        action: AdminAction,
+    ) -> Result<u64, Error> {
+        let id = governance::propose(&env, &proposer, action)?;
+        Self::bump_instance(&env);
+        Ok(id)
+    }
+
+    /// Approve an open proposal as a governance signer. Emits `gappr`.
+    pub fn approve_admin_action(env: Env, signer: Address, proposal_id: u64) -> Result<(), Error> {
+        governance::approve(&env, &signer, proposal_id)?;
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Withdraw the caller's approval from an open proposal. Emits `grevk`.
+    pub fn revoke_approval(env: Env, signer: Address, proposal_id: u64) -> Result<(), Error> {
+        governance::revoke(&env, &signer, proposal_id)?;
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Execute a proposal that has reached the governance threshold. Any
+    /// governance signer may trigger execution. Emits `gexec` and then the
+    /// event of the applied action.
+    pub fn execute_admin_action(env: Env, caller: Address, proposal_id: u64) -> Result<(), Error> {
+        let action = governance::begin_execution(&env, &caller, proposal_id)?;
+        Self::apply_admin_action(env.clone(), action)?;
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Replace the contract WASM with `wasm_hash` (#416). Admin-gated; with
+    /// governance enabled it must run through a proposal. Emits `upgrade`.
+    pub fn upgrade_wasm(env: Env, admin: Address, wasm_hash: BytesN<32>) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        governance::ensure_direct_allowed(&env)?;
+        Self::apply_upgrade_wasm(env, wasm_hash)
+    }
+
+    fn apply_upgrade_wasm(env: Env, wasm_hash: BytesN<32>) -> Result<(), Error> {
+        let admin = Self::require_admin(&env)?;
+        env.deployer()
+            .update_current_contract_wasm(wasm_hash.clone());
+        Self::bump_instance(&env);
+        env.events()
+            .publish((symbol_short!("upgrade"), admin.clone()), (admin, wasm_hash));
+        Ok(())
+    }
+
+    fn apply_admin_action(env: Env, action: AdminAction) -> Result<(), Error> {
+        match action {
+            AdminAction::SetFeeConfig(config) => Self::apply_set_fee_config(env, config),
+            AdminAction::SetFeeRecipient(recipient) => {
+                Self::apply_set_fee_recipient(env, recipient)
+            }
+            AdminAction::SetFeeDestination(config) => {
+                Self::apply_set_fee_destination(env, config)
+            }
+            AdminAction::SetPaused(paused) => Self::apply_set_paused(env, paused),
+            AdminAction::UpgradeWasm(wasm_hash) => Self::apply_upgrade_wasm(env, wasm_hash),
+            AdminAction::ReplaceGovernance(config) => governance::replace(&env, config),
+            AdminAction::DisableGovernance => governance::disable(&env),
+        }
+    }
+
     /// Set or clear the emergency pause on all registry mutations.
     ///
     /// When `paused` is `true` every write method returns
@@ -3552,6 +3699,12 @@ impl VaultRegistry {
     /// detect rapid pause/unpause cycles.
     pub fn set_paused(env: Env, admin: Address, paused: bool) -> Result<(), Error> {
         Self::require_current_admin(&env, &admin)?;
+        governance::ensure_direct_allowed(&env)?;
+        Self::apply_set_paused(env, paused)
+    }
+
+    fn apply_set_paused(env: Env, paused: bool) -> Result<(), Error> {
+        let admin = Self::require_admin(&env)?;
         env.storage().instance().set(&DataKey::Paused, &paused);
         env.storage().instance().remove(&DataKey::PauseUntil);
         Self::bump_instance(&env);
@@ -3889,6 +4042,11 @@ impl VaultRegistry {
     pub fn set_fee_config(env: Env, config: FeeConfig) -> Result<(), Error> {
         let admin = Self::require_admin(&env)?;
         admin.require_auth();
+        governance::ensure_direct_allowed(&env)?;
+        Self::apply_set_fee_config(env, config)
+    }
+
+    fn apply_set_fee_config(env: Env, config: FeeConfig) -> Result<(), Error> {
         Self::require_not_paused(&env)?;
 
         // Validate individual bounds first so callers get the more specific error
@@ -3946,6 +4104,11 @@ impl VaultRegistry {
     pub fn set_fee_recipient(env: Env, recipient: Option<Address>) -> Result<(), Error> {
         let admin = Self::require_admin(&env)?;
         admin.require_auth();
+        governance::ensure_direct_allowed(&env)?;
+        Self::apply_set_fee_recipient(env, recipient)
+    }
+
+    fn apply_set_fee_recipient(env: Env, recipient: Option<Address>) -> Result<(), Error> {
         Self::require_not_paused(&env)?;
 
         // Retrieve existing fee config
@@ -3975,6 +4138,11 @@ impl VaultRegistry {
     pub fn set_fee_destination(env: Env, config: FeeDestinationConfig) -> Result<(), Error> {
         let admin = Self::require_admin(&env)?;
         admin.require_auth();
+        governance::ensure_direct_allowed(&env)?;
+        Self::apply_set_fee_destination(env, config)
+    }
+
+    fn apply_set_fee_destination(env: Env, config: FeeDestinationConfig) -> Result<(), Error> {
         Self::require_not_paused(&env)?;
 
         let fee_config = env

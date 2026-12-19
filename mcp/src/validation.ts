@@ -283,6 +283,11 @@ export const TOOL_ARGUMENT_SPECS: Record<string, ToolArgumentSpec> = {
     confirmMainnet: CONFIRM_MAINNET,
   },
   mindvault_wallet_info: {},
+  mindvault_wallet_lock: {},
+  mindvault_policy_status: {},
+  mindvault_wallet_unlock: {
+    passphrase: { kind: "string", maxLength: 1024 },
+  },
   mindvault_use_profile: { name: { ...PROFILE_NAME, required: true } },
   mindvault_switch_network_profile: {
     name: { ...PROFILE_NAME, required: true },

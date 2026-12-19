@@ -401,6 +401,12 @@ export const ENV_VAR_DOCS: EnvVarDoc[] = [
     values: ["1", "true", "yes", "on"],
     source: "mcp/src/mock.ts",
   },
+  {
+    name: "MCP_HTTP_AUTH_TOKEN",
+    description:
+      "Bearer token required on every /mcp request when the server runs with `--transport http` (#417). Must be at least 16 characters; the HTTP transport refuses to start without it. Unused by the default stdio transport.",
+    source: "mcp/src/httpTransport.ts",
+  },
 ];
 
 /**

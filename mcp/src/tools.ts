@@ -169,6 +169,53 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     },
   },
   {
+    name: "mindvault_policy_status",
+    description:
+      "Read-only view of the agent spend policy (#419): the active rules from MINDVAULT_SPEND_POLICY_FILE, spend in the rolling 24-hour window, and the remaining daily budget. Reports enforced: false when no policy file is set.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+    annotations: {
+      title: "Spend Policy Status",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+  },
+  {
+    name: "mindvault_wallet_lock",
+    description:
+      "Lock the wallet vault (#418). Seals every wallet secret to disk and clears the decrypted secrets from memory. Public addresses stay visible. Signing and new wallet creation are refused until mindvault_wallet_unlock succeeds.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+    annotations: {
+      title: "Lock Wallet Vault",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+  },
+  {
+    name: "mindvault_wallet_unlock",
+    description:
+      "Unlock the wallet vault (#418) by decrypting the sealed wallet secrets. Uses the passphrase argument, or MINDVAULT_WALLET_PASSPHRASE when omitted. A wrong passphrase returns WALLET_UNLOCK_FAILED and leaves state unchanged. On success, any legacy plaintext wallet is re-saved in sealed form.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        passphrase: {
+          type: "string",
+          description:
+            "Wallet vault passphrase. Omit to use MINDVAULT_WALLET_PASSPHRASE. Never logged or echoed.",
+          maxLength: 1024,
+        },
+      },
+      required: [],
+    },
+    annotations: {
+      title: "Unlock Wallet Vault",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+  },
+  {
     name: "mindvault_wallet_balances",
     description:
       "Operator tool: list XLM and USDC balances for every configured agent wallet (one per profile) plus the platform wallet (PLATFORM_WALLET_ADDRESS), so the two-wallet economy is visible in one call. Includes unique-wallet totals and a read-only spend summary for the active profile. Reads Horizon only; secrets are never returned and a single wallet failing to load does not fail the call.",

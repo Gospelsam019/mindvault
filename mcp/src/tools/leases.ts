@@ -32,6 +32,7 @@ import {
 import { mapRegistryError, mapTransportError, mcpError } from "../errorMapping.js";
 import { assertAutoPaymentWithinCeiling } from "../paymentCeiling.js";
 import { recordPurchase } from "../purchaseHistory.js";
+import { assertSpendPolicy, isVerifiedStatus } from "../spendPolicy.js";
 import { recordResourceHistory } from "../resourceHistory.js";
 import { explorerTxUrl } from "../stellarExplorer.js";
 import { stroopsToUsdc } from "../usdcAmount.js";
@@ -179,6 +180,15 @@ export async function buyLease(
     usdcContract: networkPreset.usdcSacContractId,
   };
   assertAutoPaymentWithinCeiling({ price: priceUsdc, maxAutoPayUsdc: options.maxAutoPayUsdc });
+  assertSpendPolicy(
+    {
+      resourceId,
+      priceUsdc,
+      creator: resource.creator,
+      verified: isVerifiedStatus(resource.verified),
+    },
+    { profile: snapshot.profileName },
+  );
 
   if (options.dryRun) {
     return JSON.stringify(

@@ -20,6 +20,7 @@ import {
 } from "@mindvault/registry-client";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { parseTransportArgs, startHttpTransport } from "./httpTransport.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -92,6 +93,7 @@ import {
   mockSetTags,
 } from "./mock.js";
 import { purchaseHistoryTool, recordPurchase } from "./purchaseHistory.js";
+import { assertSpendPolicy, isVerifiedStatus, policyStatus } from "./spendPolicy.js";
 import {
   cancellableSleep,
   canceledToolResult,
@@ -195,6 +197,14 @@ import {
   exportSelectiveState,
   importSelectiveState,
 } from "./stateBackup.js";
+import {
+  createPassphraseSecretStore,
+  profilesForDisk,
+  unlockProfiles,
+  WalletPassphraseRequiredError,
+  WalletUnlockError,
+  type SecretStore,
+} from "./secretStore.js";
 import { provenanceChain, recordResourceHistory, resourceChangeLog } from "./resourceHistory.js";
 import { logger } from "./logger.js";
 import {
@@ -409,6 +419,22 @@ const STATE_FILE = join(STATE_DIR, "state.json");
 
 let profiles: Record<string, WalletProfile> = {};
 let activeProfileName: string = DEFAULT_PROFILE;
+/**
+ * Store for sealing wallet secrets, present only while the vault is unlocked
+ * (#418). Null means locked: secrets are not in memory and new wallets cannot
+ * be created.
+ */
+let walletStore: SecretStore | null = null;
+
+/** Passphrase from the environment, used for startup unlock when set. */
+function envWalletPassphrase(): string | undefined {
+  const value = process.env.MINDVAULT_WALLET_PASSPHRASE;
+  return value && value.length > 0 ? value : undefined;
+}
+
+function assertWalletVaultReady(): void {
+  if (!walletStore) throw new WalletPassphraseRequiredError();
+}
 const pendingWalletImportApprovals = new Map<
   string,
   { address: string; network: "testnet" | "mainnet"; expiresAt: number }
@@ -565,12 +591,30 @@ function loadState(): void {
 
   profiles = state.profiles;
   activeProfileName = state.activeProfile;
+
+  const passphrase = envWalletPassphrase();
+  if (passphrase && Object.values(profiles).some((p) => p.sealedWallet && !p.wallet)) {
+    try {
+      const store = createPassphraseSecretStore(passphrase);
+      profiles = unlockProfiles(profiles, store);
+      walletStore = store;
+    } catch (err) {
+      // Wrong passphrase: the sealed entries stay exactly as they are on disk.
+      console.error(
+        `MindVault MCP: could not unlock wallets with MINDVAULT_WALLET_PASSPHRASE: ${
+          err instanceof WalletUnlockError ? err.message : safeErrorMessage(err)
+        }`,
+      );
+    }
+  }
 }
 
 function persistableProfiles(): Record<string, WalletProfile> {
   const out: Record<string, WalletProfile> = {};
   for (const [name, profile] of Object.entries(profiles)) {
-    if (profile.wallet || profile.apiKey || name === activeProfileName) out[name] = profile;
+    if (profile.wallet || profile.sealedWallet || profile.apiKey || name === activeProfileName) {
+      out[name] = profile;
+    }
   }
   return out;
 }
@@ -588,7 +632,7 @@ function saveState(): boolean {
     const state: ProfileState = {
       version: STATE_VERSION,
       activeProfile: activeProfileName,
-      profiles: persistableProfiles(),
+      profiles: profilesForDisk(persistableProfiles(), walletStore),
     };
     persistStateWithMigrationBackup(state);
     return true;
@@ -1077,6 +1121,11 @@ async function jsonFetch(url: string, init?: RequestInit): Promise<ApiResponse<a
 function requireWallet(): AgentWallet {
   const wallet = currentWallet();
   if (!wallet) {
+    if (profiles[activeProfileName]?.sealedWallet) {
+      throw new Error(
+        `Wallet in profile "${activeProfileName}" is locked. Call mindvault_wallet_unlock or set MINDVAULT_WALLET_PASSPHRASE.`,
+      );
+    }
     throw new Error(
       `No wallet in profile "${activeProfileName}". Run mindvault_setup_wallet first.`,
     );
@@ -1561,6 +1610,7 @@ async function stellarDerivePublicKey(): Promise<DerivePublicKey> {
 }
 
 async function setupWallet(profileArg?: string): Promise<ToolOutcome> {
+  assertWalletVaultReady();
   const target = resolveProfileName(profileArg);
   const operation = "mindvault_setup_wallet failed to create wallet";
 
@@ -1614,6 +1664,7 @@ async function setupWallet(profileArg?: string): Promise<ToolOutcome> {
 }
 
 async function repairSponsoredAccount(secretKey: string, profileArg?: string): Promise<string> {
+  assertWalletVaultReady();
   const target = resolveProfileName(profileArg);
   const { Keypair } = await import("@stellar/stellar-sdk");
   const publicKey = Keypair.fromSecret(secretKey).publicKey();
@@ -2128,6 +2179,48 @@ async function serverEndpointsOutcome(): Promise<ToolOutcome> {
 }
 
 /** Switch the active profile, creating it if new. */
+/**
+ * Seal and forget the wallet secrets in memory (#418). The sealed form is
+ * written first; if that write throws, the vault stays unlocked.
+ */
+function walletLockOutcome(): ToolOutcome {
+  if (!walletStore) {
+    return "The wallet vault is already locked, or no passphrase is set. Set MINDVAULT_WALLET_PASSPHRASE or call mindvault_wallet_unlock first.";
+  }
+  const sealedProfiles = profilesForDisk(profiles, walletStore);
+  persistStateWithMigrationBackup({
+    version: STATE_VERSION,
+    activeProfile: activeProfileName,
+    profiles: sealedProfiles,
+  });
+  profiles = sealedProfiles;
+  walletStore = null;
+  return "Wallet vault locked. Wallet secrets are sealed on disk and cleared from memory.";
+}
+
+/**
+ * Decrypt the sealed wallets with `passphrase`, or MINDVAULT_WALLET_PASSPHRASE
+ * when none is given. A wrong passphrase returns WALLET_UNLOCK_FAILED and
+ * changes nothing in memory or on disk.
+ */
+function walletUnlockOutcome(passphraseArg?: string): ToolOutcome {
+  const passphrase = passphraseArg ?? envWalletPassphrase();
+  if (!passphrase) throw new WalletPassphraseRequiredError();
+  const store = createPassphraseSecretStore(passphrase);
+  try {
+    profiles = unlockProfiles(profiles, store);
+  } catch (err) {
+    if (err instanceof WalletUnlockError) {
+      return { text: err.message, structured: { code: "WALLET_UNLOCK_FAILED" } };
+    }
+    throw err;
+  }
+  walletStore = store;
+  // Persisting now converts any legacy plaintext wallet to the sealed form.
+  saveState();
+  return "Wallet vault unlocked.";
+}
+
 function useProfileOutcome(nameArg: string): ToolOutcome {
   if (!isValidProfileName(nameArg)) {
     throw new Error(
@@ -2182,7 +2275,7 @@ function listProfilesOutcome(): ToolOutcome {
     active: activeProfileName,
     profiles: names.map((name) => ({
       name,
-      address: profiles[name].wallet ? profiles[name].wallet!.publicKey : null,
+      address: profiles[name].wallet?.publicKey ?? profiles[name].sealedWallet?.publicKey ?? null,
       publisherRegistered: !!profiles[name].apiKey,
       active: name === activeProfileName,
     })),
@@ -2767,6 +2860,15 @@ export async function buy(
     const previewPrice = String(meta.data.price);
     const approvedPrice = estimatedPrice ?? previewPrice;
     assertAutoPaymentWithinCeiling({ price: approvedPrice, maxAutoPayUsdc });
+    assertSpendPolicy(
+      {
+        resourceId,
+        priceUsdc: approvedPrice,
+        creator: meta.data?.creator ?? null,
+        verified: isVerifiedStatus(meta.data?.verificationStatus),
+      },
+      { profile: activeProfileName },
+    );
     return JSON.stringify(
       dryRunBuy(resourceId, NETWORK, BASE_URL, !!activeProfile().wallet, previewPrice),
       null,
@@ -2787,6 +2889,15 @@ export async function buy(
   const previewPrice = String(meta.data.price);
   const approvedPrice = estimatedPrice ?? previewPrice;
   assertAutoPaymentWithinCeiling({ price: approvedPrice, maxAutoPayUsdc });
+  const policyCandidate = {
+    resourceId,
+    creator: meta.data?.creator ?? null,
+    verified: isVerifiedStatus(meta.data?.verificationStatus),
+  };
+  assertSpendPolicy(
+    { ...policyCandidate, priceUsdc: approvedPrice },
+    { profile: snapshot.profileName },
+  );
 
   let challengePrice = previewPrice;
   try {
@@ -2811,6 +2922,12 @@ export async function buy(
   if (priceCheck.priceChanged && priceCheck.confirmation) {
     return JSON.stringify(priceCheck.confirmation, null, 2);
   }
+  // The challenge can raise the price after the first check, so judge the
+  // price that will actually be signed.
+  assertSpendPolicy(
+    { ...policyCandidate, priceUsdc: challengePrice },
+    { profile: snapshot.profileName },
+  );
 
   const shortMsg = await insufficientFundsMessage(
     snapshot.wallet,
@@ -4444,6 +4561,8 @@ function isDispatchableTool(name: string): boolean {
 
 const STATE_MUTATING_TOOLS = new Set([
   "mindvault_setup_wallet",
+  "mindvault_wallet_lock",
+  "mindvault_wallet_unlock",
   "mindvault_repair_sponsored_account",
   "mindvault_use_profile",
   "mindvault_switch_network_profile",
@@ -4531,6 +4650,12 @@ async function dispatchToolOutcome(
         );
       case "mindvault_wallet_info":
         return walletInfoOutcome();
+      case "mindvault_policy_status":
+        return JSON.stringify(policyStatus({ profile: activeProfileName }), null, 2);
+      case "mindvault_wallet_lock":
+        return walletLockOutcome();
+      case "mindvault_wallet_unlock":
+        return walletUnlockOutcome(optionalString(args, "passphrase"));
       case "mindvault_use_profile":
         return useProfileOutcome(requiredString(args, "name"));
       case "mindvault_switch_network_profile":
@@ -4805,165 +4930,177 @@ export function normalizeToolResultForTest(name: string, outcome: ToolOutcome) {
   return normalizeToolResult(name, outcome, outputSchemaFor);
 }
 
-const server = new Server(
-  { name: "mindvault", version: "1.0.0" },
-  { capabilities: { tools: {}, prompts: {}, resources: {} } },
-);
+// Builds a MindVault MCP server with every handler registered (#417). Stdio
+// uses one instance; the HTTP transport builds one per session so each session
+// has its own transport, cancellation, and progress wiring.
+function createMindVaultMcpServer(): Server {
+  const server = new Server(
+    { name: "mindvault", version: "1.0.0" },
+    { capabilities: { tools: {}, prompts: {}, resources: {} } },
+  );
 
-// ── MCP resources (#545) ─────────────────────────────────────────────────────
-// The vault catalog is exposed as resources so agents can discover entries
-// (resources/list) and read their public metadata (resources/read) without
-// invoking a tool. URIs are stable: mindvault://resource/<id>. Reads never
-// return gated content — only the public meta endpoint is consulted.
+  // ── MCP resources (#545) ─────────────────────────────────────────────────────
+  // The vault catalog is exposed as resources so agents can discover entries
+  // (resources/list) and read their public metadata (resources/read) without
+  // invoking a tool. URIs are stable: mindvault://resource/<id>. Reads never
+  // return gated content — only the public meta endpoint is consulted.
 
-server.setRequestHandler(ListResourcesRequestSchema, async () => {
-  let catalogResources: McpResource[] = [];
-  try {
-    catalogResources = await listCatalogResources();
-  } catch {
-    logger.warn("MindVault MCP catalog resources unavailable; exposing server metadata only.");
-  }
-  return { resources: [serverMetadataResource(), ...catalogResources] };
-});
+  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    let catalogResources: McpResource[] = [];
+    try {
+      catalogResources = await listCatalogResources();
+    } catch {
+      logger.warn("MindVault MCP catalog resources unavailable; exposing server metadata only.");
+    }
+    return { resources: [serverMetadataResource(), ...catalogResources] };
+  });
 
-server.setRequestHandler(ReadResourceRequestSchema, async (request) => ({
-  contents: [
-    request.params.uri === SERVER_METADATA_URI
-      ? readServerMetadata(request.params.uri, {
-          activeNetwork: STELLAR_NETWORK,
-          registryId: REGISTRY_CONTRACT_ID || null,
-          toolCapabilityVersion: MCP_TOOL_CAPABILITY_VERSION,
-          status: "running",
-        })
-      : await readCatalogResource(request.params.uri),
-  ],
-}));
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => ({
+    contents: [
+      request.params.uri === SERVER_METADATA_URI
+        ? readServerMetadata(request.params.uri, {
+            activeNetwork: STELLAR_NETWORK,
+            registryId: REGISTRY_CONTRACT_ID || null,
+            toolCapabilityVersion: MCP_TOOL_CAPABILITY_VERSION,
+            status: "running",
+          })
+        : await readCatalogResource(request.params.uri),
+    ],
+  }));
 
-// ListTools is derived from TOOL_DEFINITIONS rather than restated here (#596).
-// The handler used to carry its own copy of the whole list, which had drifted
-// from tools.ts in both directions — six implemented tools were undiscoverable,
-// two advertised tools were missing from the generated docs, and several
-// schemas had lost their field descriptions and optional arguments.
-// `listToolsContract.test.ts` checks this response against the definitions, the
-// argument validator, and the dispatch switch on every run.
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: advertisedTools(process.env),
-}));
+  // ListTools is derived from TOOL_DEFINITIONS rather than restated here (#596).
+  // The handler used to carry its own copy of the whole list, which had drifted
+  // from tools.ts in both directions — six implemented tools were undiscoverable,
+  // two advertised tools were missing from the generated docs, and several
+  // schemas had lost their field descriptions and optional arguments.
+  // `listToolsContract.test.ts` checks this response against the definitions, the
+  // argument validator, and the dispatch switch on every run.
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: advertisedTools(process.env),
+  }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-  const { name, arguments: args = {} } = request.params;
-  const progressToken = request.params._meta?.progressToken;
-  // Settled in `finally`, before the result is returned, so every progress
-  // notification for this call goes out ahead of it and none after (#841).
-  const progress =
-    progressToken != null
-      ? scopeProgressToRequest(
-          createProgressEmitter({ token: progressToken, send: extra.sendNotification }),
-        )
-      : undefined;
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const { name, arguments: args = {} } = request.params;
+    const progressToken = request.params._meta?.progressToken;
+    // Settled in `finally`, before the result is returned, so every progress
+    // notification for this call goes out ahead of it and none after (#841).
+    const progress =
+      progressToken != null
+        ? scopeProgressToRequest(
+            createProgressEmitter({ token: progressToken, send: extra.sendNotification }),
+          )
+        : undefined;
 
-  return withNewCorrelationId(async (correlationId) =>
-    withTracedSpan(
-      {
-        name: `mcp.tool.${name}`,
-        kind: "SERVER",
-        toolName: name,
-        correlationId,
-        root: true,
-        attributes: {
-          "mcp.tool.name": name,
-          "mindvault.correlation_id": correlationId,
+    return withNewCorrelationId(async (correlationId) =>
+      withTracedSpan(
+        {
+          name: `mcp.tool.${name}`,
+          kind: "SERVER",
+          toolName: name,
+          correlationId,
+          root: true,
+          attributes: {
+            "mcp.tool.name": name,
+            "mindvault.correlation_id": correlationId,
+          },
         },
-      },
-      async (traceCtx) => {
-        const startedAt = Date.now();
-        logToolStart(name, args as Record<string, unknown>);
-        try {
-          const result = await measureTool(metrics, name, () =>
-            runCancellable(name, extra?.signal, () =>
-              dispatchToolOutcome(name, args, progress?.emit),
-            ),
-          );
-          logToolSuccess(name, Date.now() - startedAt, { network: STELLAR_NETWORK });
-          // Opt-in structured telemetry stream (#891): one OTLP line to stderr per
-          // tool call when MINDVAULT_METRICS_EXPORT_CONSOLE is set, so a log
-          // collector or otel-collector can tail the export without touching stdout.
-          if (metricsExportToConsoleEnabled(process.env) && metrics.enabled) {
-            console.error(metricsExportLine(metrics.snapshot(), "otlp"));
-          }
-          return attachTraceContext(
-            attachCorrelationId(normalizeToolResult(name, result, outputSchemaFor), correlationId),
-            traceCtx,
-          );
-        } catch (err: any) {
-          const durationMs = Date.now() - startedAt;
-          if (isToolCanceled(err)) {
-            logToolError(name, durationMs, err, { errorCategory: "canceled" });
-            const transaction =
-              name === "mindvault_tx_status" && typeof args.txHash === "string"
-                ? { hash: args.txHash, status: "IN_PROGRESS" }
-                : undefined;
+        async (traceCtx) => {
+          const startedAt = Date.now();
+          logToolStart(name, args as Record<string, unknown>);
+          try {
+            const result = await measureTool(metrics, name, () =>
+              runCancellable(name, extra?.signal, () =>
+                dispatchToolOutcome(name, args, progress?.emit),
+              ),
+            );
+            logToolSuccess(name, Date.now() - startedAt, { network: STELLAR_NETWORK });
+            // Opt-in structured telemetry stream (#891): one OTLP line to stderr per
+            // tool call when MINDVAULT_METRICS_EXPORT_CONSOLE is set, so a log
+            // collector or otel-collector can tail the export without touching stdout.
+            if (metricsExportToConsoleEnabled(process.env) && metrics.enabled) {
+              console.error(metricsExportLine(metrics.snapshot(), "otlp"));
+            }
             return attachTraceContext(
-              attachCorrelationId(canceledToolResult(name, transaction), correlationId),
+              attachCorrelationId(
+                normalizeToolResult(name, result, outputSchemaFor),
+                correlationId,
+              ),
               traceCtx,
             );
+          } catch (err: any) {
+            const durationMs = Date.now() - startedAt;
+            if (isToolCanceled(err)) {
+              logToolError(name, durationMs, err, { errorCategory: "canceled" });
+              const transaction =
+                name === "mindvault_tx_status" && typeof args.txHash === "string"
+                  ? { hash: args.txHash, status: "IN_PROGRESS" }
+                  : undefined;
+              return attachTraceContext(
+                attachCorrelationId(canceledToolResult(name, transaction), correlationId),
+                traceCtx,
+              );
+            }
+            const mapped = mappedErrorOf(err);
+            logToolError(name, durationMs, err, {
+              errorCategory: mapped?.category,
+              httpStatus: mapped?.status,
+            });
+            return attachTraceContext(
+              attachCorrelationId(
+                {
+                  content: [
+                    {
+                      type: "text",
+                      text: `Error: ${safeErrorMessage(err)}${traceSuffix(traceCtx.traceId)}`,
+                    },
+                  ],
+                  isError: true,
+                  ...(mapped && !outputSchemaFor(name)
+                    ? {
+                        structuredContent: {
+                          troubleshooting: troubleshootingHint(mapped, traceCtx.traceId),
+                          traceId: traceCtx.traceId,
+                        },
+                      }
+                    : {}),
+                },
+                correlationId,
+              ),
+              traceCtx,
+            );
+          } finally {
+            await progress?.settle();
           }
-          const mapped = mappedErrorOf(err);
-          logToolError(name, durationMs, err, {
-            errorCategory: mapped?.category,
-            httpStatus: mapped?.status,
-          });
-          return attachTraceContext(
-            attachCorrelationId(
-              {
-                content: [
-                  {
-                    type: "text",
-                    text: `Error: ${safeErrorMessage(err)}${traceSuffix(traceCtx.traceId)}`,
-                  },
-                ],
-                isError: true,
-                ...(mapped && !outputSchemaFor(name)
-                  ? {
-                      structuredContent: {
-                        troubleshooting: troubleshootingHint(mapped, traceCtx.traceId),
-                        traceId: traceCtx.traceId,
-                      },
-                    }
-                  : {}),
-              },
-              correlationId,
-            ),
-            traceCtx,
-          );
-        } finally {
-          await progress?.settle();
-        }
-      },
-    ),
-  );
-});
+        },
+      ),
+    );
+  });
 
-server.setRequestHandler(ListPromptsRequestSchema, async () => ({
-  prompts: PROMPT_DEFINITIONS.map((p) => ({
-    name: p.name,
-    description: p.description,
-    arguments: p.arguments.map((a) => ({
-      name: a.name,
-      description: a.description,
-      required: a.required,
+  server.setRequestHandler(ListPromptsRequestSchema, async () => ({
+    prompts: PROMPT_DEFINITIONS.map((p) => ({
+      name: p.name,
+      description: p.description,
+      arguments: p.arguments.map((a) => ({
+        name: a.name,
+        description: a.description,
+        required: a.required,
+      })),
     })),
-  })),
-}));
+  }));
 
-server.setRequestHandler(GetPromptRequestSchema, async (request) => {
-  const { name, arguments: args = {} } = request.params;
-  const result = getPrompt(name, args as Record<string, string | undefined>);
-  return {
-    description: result.description,
-    messages: result.messages,
-  };
-});
+  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    const { name, arguments: args = {} } = request.params;
+    const result = getPrompt(name, args as Record<string, string | undefined>);
+    return {
+      description: result.description,
+      messages: result.messages,
+    };
+  });
+
+  return server;
+}
+
+const server = createMindVaultMcpServer();
 
 if (!process.env.VITEST && !MOCK) {
   void checkContractBindings({
@@ -4997,24 +5134,69 @@ async function shutdown(signal: string): Promise<void> {
   process.exit(exitCode);
 }
 
-if (!process.env.VITEST) {
-  installStdioGuard();
-  const transport = new StdioServerTransport();
+// Streamable HTTP mode (#417): `--transport http --port <n>` with a bearer
+// token in MCP_HTTP_AUTH_TOKEN. Bound to 127.0.0.1 by default. Diagnostics go
+// to stderr because stdout is not used by this transport.
+async function startHttpMode(host: string, port: number): Promise<void> {
+  const log = (message: string) => process.stderr.write(`[mindvault-mcp] ${message}\n`);
+  let running: Awaited<ReturnType<typeof startHttpTransport>>;
+  try {
+    running = await startHttpTransport({
+      createServer: createMindVaultMcpServer,
+      authToken: process.env.MCP_HTTP_AUTH_TOKEN ?? "",
+      host,
+      port,
+      log,
+    });
+  } catch (error) {
+    log(
+      `failed to start HTTP transport: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    process.exit(1);
+  }
+  log(`listening on ${running.url}`);
 
-  transport.onclose = () => shutdown("transport-close");
-  transport.onerror = () => shutdown("transport-error");
+  let stopping = false;
+  const stop = async (signal: string): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
+    try {
+      saveState();
+      await running.close();
+    } catch {
+      void 0;
+    }
+    process.exit(signal === "SIGINT" ? 130 : 0);
+  };
+  process.on("SIGINT", () => void stop("SIGINT"));
+  process.on("SIGTERM", () => void stop("SIGTERM"));
 
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-
-  process.stdin.on("end", () => shutdown("stdin-EOF"));
-
-  // Best-effort catalog cache pre-warm (#882). Fire-and-forget: never blocks
-  // startup and never crashes the process if the API is unreachable — a
-  // failed pre-warm just means the first mindvault_browse pays the normal
-  // cold-cache cost, which is the status quo this is improving on, not a
-  // regression.
   prewarmCatalogCache().catch(() => {});
+}
 
-  await server.connect(transport);
+if (!process.env.VITEST) {
+  const mode = parseTransportArgs(process.argv.slice(2));
+  if (mode.kind === "http") {
+    await startHttpMode(mode.host, mode.port);
+  } else {
+    installStdioGuard();
+    const transport = new StdioServerTransport();
+
+    transport.onclose = () => shutdown("transport-close");
+    transport.onerror = () => shutdown("transport-error");
+
+    process.on("SIGINT", () => shutdown("SIGINT"));
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
+
+    process.stdin.on("end", () => shutdown("stdin-EOF"));
+
+    // Best-effort catalog cache pre-warm (#882). Fire-and-forget: never blocks
+    // startup and never crashes the process if the API is unreachable — a
+    // failed pre-warm just means the first mindvault_browse pays the normal
+    // cold-cache cost, which is the status quo this is improving on, not a
+    // regression.
+    prewarmCatalogCache().catch(() => {});
+
+    await server.connect(transport);
+  }
 }
