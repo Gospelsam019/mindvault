@@ -1302,10 +1302,23 @@ cursor-based `*_page` listings: twelve new methods and six new types took the
 build from ~91 KB to ~107 KB, almost entirely spec entries and generated XDR
 conversions, with the release profile already at `opt-level = "z"`, LTO, one
 codegen unit and stripped symbols. If genuine feature
-additions push past the current limit, raise `MAX_SIZE` in
-`.github/workflows/contract-ci.yml` (and `MAX` in
-`contracts/vault-registry/Makefile`) and explain the growth in your PR
+additions push past the current limit, raise the ceiling passed to
+`scripts/check-wasm-size.mjs` in `.github/workflows/contract-ci.yml` and
+`contract/contracts/vault-registry/Makefile`, update
+`docs/contract-wasm-size-budget.md`, and explain the growth in your PR
 description.
+
+Run the check and see per-function hotspots locally with:
+
+```bash
+node scripts/check-wasm-size.mjs \
+  --wasm contract/target/wasm32v1-none/release/vault_registry.wasm \
+  --max-bytes 114688
+```
+
+The script exits non-zero when the artifact exceeds the ceiling and logs a
+section breakdown plus hotspots via `twiggy` or `wasm-objdump` when installed.
+See `docs/contract-wasm-size-budget.md` for the release profile audit.
 
 ### Storage footprint
 

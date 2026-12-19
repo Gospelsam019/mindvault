@@ -6213,9 +6213,10 @@ impl VaultRegistry {
         }
     }
 
-    /// Adjust the listed-count index by a signed delta. Panics on underflow
-    /// (should never happen in production because the delta is always paired
-    /// with a prior state check).
+    /// Adjust the listed-count index by a signed delta. Traps on overflow or
+    /// underflow (should never happen in production because the delta is always
+    /// paired with a prior state check). A bare `panic!()` is used instead of
+    /// `.expect("…")` so no message strings are pulled into the WASM binary.
     fn bump_listed_count(env: &Env, delta: i32) {
         let current: u32 = env
             .storage()
@@ -6223,13 +6224,15 @@ impl VaultRegistry {
             .get(&DataKey::ListedCount)
             .unwrap_or(0);
         let next = if delta > 0 {
-            current
-                .checked_add(delta as u32)
-                .expect("listed count overflow")
+            match current.checked_add(delta as u32) {
+                Some(next) => next,
+                None => panic!(),
+            }
         } else {
-            current
-                .checked_sub(delta.unsigned_abs())
-                .expect("listed count underflow")
+            match current.checked_sub(delta.unsigned_abs()) {
+                Some(next) => next,
+                None => panic!(),
+            }
         };
         env.storage().instance().set(&DataKey::ListedCount, &next);
         Self::bump_instance(env);
@@ -6486,17 +6489,20 @@ impl VaultRegistry {
 
     /// Adjust `creator`'s listed-count index by a signed delta. Same contract
     /// as `bump_listed_count`: the delta is always paired with a prior state
-    /// check, so underflow would be a logic error and panics.
+    /// check, so underflow would be a logic error and traps. Uses a bare
+    /// `panic!()` so no message strings are included in the WASM binary.
     fn bump_creator_listed_count(env: &Env, creator: &Address, delta: i32) {
         let current = Self::creator_listed(env, creator);
         let next = if delta > 0 {
-            current
-                .checked_add(delta as u32)
-                .expect("creator listed count overflow")
+            match current.checked_add(delta as u32) {
+                Some(next) => next,
+                None => panic!(),
+            }
         } else {
-            current
-                .checked_sub(delta.unsigned_abs())
-                .expect("creator listed count underflow")
+            match current.checked_sub(delta.unsigned_abs()) {
+                Some(next) => next,
+                None => panic!(),
+            }
         };
         env.storage()
             .instance()
