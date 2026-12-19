@@ -113,6 +113,11 @@ pub const MAX_BATCH_REGISTER: u32 = 10;
 pub const MAX_BATCH_READ: u32 = 20;
 /// Maximum number of prices that can be updated in one `set_price_many` call.
 pub const MAX_BATCH_PRICE_UPDATES: u32 = 10;
+/// Maximum number of Stellar Asset Contracts on the payment allowlist (#396).
+pub const MAX_SUPPORTED_ASSETS: u32 = 16;
+/// Maximum resource ids per `extend_resources_ttl_many` call, and maximum index
+/// slots per `extend_index_ttl_range` call (#399).
+pub const MAX_TTL_BATCH: u32 = 20;
 /// Maximum number of ids accepted by a single `repair_index_chunk` call, so
 /// each chunked index-repair transaction stays bounded on large registries.
 pub const REPAIR_INDEX_CHUNK_CAP: u32 = 50;
@@ -353,6 +358,22 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("list_by_state", "—"),
     // ── Ownership transfer with terms handoff (#808) ──────────────────────
     ("transfer_ownership_with_terms", "creator"),
+    // ── Multi-asset payment allowlist (#396) ──────────────────────────────
+    ("add_supported_asset", "admin"),
+    ("remove_supported_asset", "admin"),
+    ("list_supported_assets", "—"),
+    ("set_resource_asset", "creator"),
+    ("get_resource_asset", "—"),
+    ("record_payment_with_asset", "settler + payer"),
+    ("buy_lease_with_asset", "holder"),
+    // ── Pull-based claimable balances (#397) ──────────────────────────────
+    ("get_claimable_balance", "—"),
+    ("claim_balance", "recipient"),
+    // ── Batch TTL maintenance for keepers (#399) ──────────────────────────
+    ("registry_ttl_limits", "—"),
+    ("extend_resources_ttl_many", "—"),
+    ("extend_registry_instance_ttl", "—"),
+    ("extend_index_ttl_range", "—"),
 ];
 
 /// Canonical list of every error code this contract can return, paired with
@@ -416,6 +437,15 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
     (51, "InvalidMetadataPointers", "`set_metadata_pointers` received an empty, oversized (> `MAX_METADATA_POINTERS`), or duplicate pointer list, or an out-of-range `primary` index."),
     (52, "AdminAlreadySet", "`bootstrap_dual_admin` was called after an admin was already set."),
     (53, "RecoveryAdminNotSet", "`recover_admin` was called but no recovery admin is configured."),
+    (55, "AssetNotSupported", "A payment or lease named an asset that is not on the allowlist, or `remove_supported_asset` targeted an unlisted asset."),
+    (56, "AssetAlreadySupported", "`add_supported_asset` was called for an asset already on the allowlist."),
+    (57, "AssetListFull", "`add_supported_asset` would exceed `MAX_SUPPORTED_ASSETS`."),
+    (59, "InsufficientClaimable", "`claim_balance` asked for more than the recipient's accrued balance for that asset."),
+    (62, "EmptyTtlBatch", "A TTL batch call was given an empty id list, or `extend_index_ttl_range` was given `limit = 0`."),
+    (63, "InvalidTtlBounds", "TTL bounds are invalid: `threshold > extend_to`, `extend_to` is zero, or `extend_to` exceeds the network maximum TTL."),
+    (61, "ReentrantCall", "A guarded payment, refund, or lease entry point was re-entered while its reentrancy lock was held (`settle_payment`, `record_creator_refund`, `buy_lease`)."),
+    (60, "ArithmeticOverflow", "A checked addition on a claimable balance overflowed `i128`."),
+    (58, "AssetMismatch", "The asset supplied to a payment or lease does not match the resource's configured asset."),
     (54, "InvalidRepairCursor", "`repair_index_chunk` received a cursor past the current `Count`, which would claim index slots the repair never wrote."),
 ];
 
@@ -545,6 +575,7 @@ pub const EVENT_SCHEMA: &[(&str, &str)] = &[
         "FeeDestinationUpdated { old_destination, new_destination, ledger }",
     ),
     ("ttlext", "()"),
+    ("claimed", "(Option<Address>, i128, i128): (asset, amount, remaining)"),
     (
         "txfrterms",
         "TransferWithTermsEvent { id, previous_owner, new_owner, terms_hash, attestation_reset }",
@@ -1056,6 +1087,30 @@ pub enum AuxKey {
     /// Cumulative resale royalty capture audit summary for a resource. Value
     /// type: `ResaleRoyaltySummary`.
     ResaleRoyaltySummary(String),
+    /// Reentrancy lock for guarded payment, refund and lease entry points (#398).
+    /// Lives in temporary storage and exists only for the duration of one call.
+    /// Value type: `bool`.
+    ReentrancyLock,
+}
+
+/// Sibling key enum for the multi-asset payment allowlist (#396). Kept out of
+/// [`DataKey`], which is already at the contract-spec variant limit.
+#[contracttype]
+#[derive(Clone)]
+pub enum AssetKey {
+    /// Admin-managed allowlist of Stellar Asset Contract addresses accepted
+    /// beyond the default USDC. Instance storage. Value type: `Vec<Address>`.
+    SupportedAssets,
+    /// Settlement asset configured for a resource. Absent means default USDC.
+    /// Value type: `Address`.
+    ResourceAsset(String),
+    /// Settlement asset recorded on a payment receipt. Absent means default USDC.
+    /// Value type: `Address`.
+    PaymentAsset(String),
+    /// Pull-claimable settlement balance for `(recipient, asset)`; `None` asset is
+    /// default USDC. Accrued by `settle_payment`, drained by `claim_balance`.
+    /// Value type: `i128` (asset base units).
+    Claimable(Address, Option<Address>),
 }
 
 /// Payload of every role grant/revoke event (`addverif`/`rmverif`,
@@ -1467,6 +1522,29 @@ pub enum Error {
     /// A `repair_index_chunk` cursor exceeded the current `Count`, which would
     /// claim index slots the repair never wrote.
     InvalidRepairCursor = 54,
+    /// A payment or lease named an asset that is not on the admin allowlist, or
+    /// `remove_supported_asset` was called for an asset that is not listed.
+    AssetNotSupported = 55,
+    /// `add_supported_asset` was called for an asset already on the allowlist.
+    AssetAlreadySupported = 56,
+    /// `add_supported_asset` would exceed `MAX_SUPPORTED_ASSETS`.
+    AssetListFull = 57,
+    /// The asset supplied to a payment or lease does not match the asset
+    /// configured for the resource (the default USDC path is only valid for
+    /// resources with no configured asset).
+    AssetMismatch = 58,
+    /// `claim_balance` asked for more than the recipient's accrued balance.
+    InsufficientClaimable = 59,
+    /// A checked addition on a claimable balance overflowed `i128`.
+    ArithmeticOverflow = 60,
+    /// A guarded payment, refund, or lease entry point was re-entered while its
+    /// reentrancy lock was held.
+    ReentrantCall = 61,
+    /// A TTL batch call was given an empty id list or a zero-length range.
+    EmptyTtlBatch = 62,
+    /// TTL extension bounds are invalid: `threshold > extend_to`, `extend_to` is
+    /// zero, or `extend_to` exceeds the network's maximum entry TTL.
+    InvalidTtlBounds = 63,
 }
 
 mod admin_nomination_cancel;
@@ -1482,6 +1560,26 @@ pub use resale_royalty::{
 };
 mod role_inventory;
 pub use role_inventory::{RoleKind, RolePage, MAX_ROLE_MEMBERS, ROLE_PAGE_CAP};
+
+/// Per-id outcome of `extend_resources_ttl_many`. `extended` is `false` for ids
+/// with no stored resource and for tombstoned resources, which are skipped.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtlExtendResult {
+    pub id: String,
+    pub extended: bool,
+}
+
+/// Network TTL limits a keeper needs to pick valid `threshold` and `extend_to`
+/// values. Returned by `registry_ttl_limits`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtlLimits {
+    /// Maximum TTL in ledgers that any entry may be extended to.
+    pub max_ttl: u32,
+    /// Maximum ids or index slots per TTL batch call (`MAX_TTL_BATCH`).
+    pub max_batch: u32,
+}
 
 #[contract]
 pub struct VaultRegistry;
@@ -4240,6 +4338,7 @@ impl VaultRegistry {
             amount,
             &tx_hash,
         )?;
+        Self::check_asset_for_resource(&env, &resource_id, &None)?;
         Self::write_payment(&env, receipt_id, resource_id, payer, amount, tx_hash)?;
         Ok(())
     }
@@ -4306,6 +4405,14 @@ impl VaultRegistry {
     /// (with `state: Settled`) so off-chain indexers can confirm settlement
     /// without reading contract storage.
     pub fn settle_payment(env: Env, settler: Address, receipt_id: String) -> Result<(), Error> {
+        Self::enter_guard(&env)?;
+        let result = Self::settle_payment_body(env.clone(), settler, receipt_id);
+        Self::exit_guard(&env);
+        result
+    }
+
+    /// Body of `settle_payment`, run under the reentrancy guard (#398).
+    fn settle_payment_body(env: Env, settler: Address, receipt_id: String) -> Result<(), Error> {
         settler.require_auth();
         if !Self::is_settler(env.clone(), settler) {
             return Err(Error::NotSettler);
@@ -4342,6 +4449,7 @@ impl VaultRegistry {
             Self::bump_persistent(&env, &recipient_key);
         }
 
+        Self::credit_settlement_balances(&env, &receipt_id, &receipt.resource_id, receipt.amount)?;
         env.events()
             .publish((symbol_short!("settle"), receipt_id), receipt);
         Ok(())
@@ -4450,6 +4558,30 @@ impl VaultRegistry {
     /// The transfer must already have occurred; the registry stores its hash
     /// as an audit anchor and does not custody or move USDC.
     pub fn record_creator_refund(
+        env: Env,
+        creator: Address,
+        refund_id: String,
+        payment_receipt_id: String,
+        recipient: Address,
+        amount: i128,
+        tx_hash: String,
+    ) -> Result<(), Error> {
+        Self::enter_guard(&env)?;
+        let result = Self::record_creator_refund_body(
+            env.clone(),
+            creator,
+            refund_id,
+            payment_receipt_id,
+            recipient,
+            amount,
+            tx_hash,
+        );
+        Self::exit_guard(&env);
+        result
+    }
+
+    /// Body of `record_creator_refund`, run under the reentrancy guard (#398).
+    fn record_creator_refund_body(
         env: Env,
         creator: Address,
         refund_id: String,
@@ -5199,6 +5331,21 @@ impl VaultRegistry {
         amount: i128,
         tx_hash: String,
     ) -> Result<Lease, Error> {
+        Self::enter_guard(&env)?;
+        let result = Self::buy_lease_body(env.clone(), holder, resource_id, tier, amount, tx_hash);
+        Self::exit_guard(&env);
+        result
+    }
+
+    /// Body of `buy_lease`, run under the reentrancy guard (#398).
+    fn buy_lease_body(
+        env: Env,
+        holder: Address,
+        resource_id: String,
+        tier: LeaseTier,
+        amount: i128,
+        tx_hash: String,
+    ) -> Result<Lease, Error> {
         holder.require_auth();
         Self::write_lease(
             &env,
@@ -5460,6 +5607,328 @@ impl VaultRegistry {
         }
         env.events()
             .publish((symbol_short!("ttlext"), resource_id), ());
+        Ok(())
+    }
+
+    // ── Issue #396: multi-asset payment allowlist ─────────────────────────
+
+    /// Add a Stellar Asset Contract to the payment allowlist. Admin only.
+    ///
+    /// Errors `AssetAlreadySupported` for duplicates and `AssetListFull` once
+    /// [`MAX_SUPPORTED_ASSETS`] entries are stored. Existing resources are not
+    /// touched.
+    pub fn add_supported_asset(env: Env, admin: Address, asset: Address) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        admin.require_auth();
+        let mut assets = Self::load_supported_assets(&env);
+        if Self::asset_in(&assets, &asset) {
+            return Err(Error::AssetAlreadySupported);
+        }
+        if assets.len() >= MAX_SUPPORTED_ASSETS {
+            return Err(Error::AssetListFull);
+        }
+        assets.push_back(asset);
+        env.storage()
+            .instance()
+            .set(&AssetKey::SupportedAssets, &assets);
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Remove an asset from the payment allowlist. Admin only; errors
+    /// `AssetNotSupported` if it is not listed.
+    ///
+    /// Resources configured for the removed asset keep that setting, but
+    /// `record_payment_with_asset` and `buy_lease_with_asset` reject it until it
+    /// is re-added. Removal stops new payments without rewriting history.
+    pub fn remove_supported_asset(env: Env, admin: Address, asset: Address) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        admin.require_auth();
+        let assets = Self::load_supported_assets(&env);
+        let mut kept: Vec<Address> = Vec::new(&env);
+        let mut found = false;
+        for listed in assets.iter() {
+            if listed == asset {
+                found = true;
+            } else {
+                kept.push_back(listed);
+            }
+        }
+        if !found {
+            return Err(Error::AssetNotSupported);
+        }
+        env.storage()
+            .instance()
+            .set(&AssetKey::SupportedAssets, &kept);
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Return the payment allowlist in insertion order. The default USDC path
+    /// (`asset = None` on payment and lease calls) is not listed here.
+    pub fn list_supported_assets(env: Env) -> Vec<Address> {
+        Self::load_supported_assets(&env)
+    }
+
+    /// Configure the settlement asset for a resource. Creator only.
+    ///
+    /// `Some(asset)` must be on the allowlist (`AssetNotSupported` otherwise).
+    /// `None` restores the default USDC. Tombstoned resources are immutable.
+    pub fn set_resource_asset(
+        env: Env,
+        creator: Address,
+        resource_id: String,
+        asset: Option<Address>,
+    ) -> Result<(), Error> {
+        Self::validate_resource_id(&resource_id)?;
+        creator.require_auth();
+        let resource = Self::load(&env, &resource_id)?;
+        if resource.creator != creator {
+            return Err(Error::Unauthorized);
+        }
+        if resource.state == ResourceState::Tombstoned {
+            return Err(Error::ResourceNotMutable);
+        }
+        let key = AssetKey::ResourceAsset(resource_id);
+        match asset {
+            Some(configured) => {
+                if !Self::asset_in(&Self::load_supported_assets(&env), &configured) {
+                    return Err(Error::AssetNotSupported);
+                }
+                env.storage().persistent().set(&key, &configured);
+                Self::bump_persistent(&env, &key);
+            }
+            None => env.storage().persistent().remove(&key),
+        }
+        Ok(())
+    }
+
+    /// Read a resource's configured settlement asset. `None` means default USDC,
+    /// which is also what every resource registered before #396 reports.
+    pub fn get_resource_asset(env: Env, resource_id: String) -> Result<Option<Address>, Error> {
+        Self::validate_resource_id(&resource_id)?;
+        Self::load(&env, &resource_id)?;
+        Ok(Self::configured_asset(&env, &resource_id))
+    }
+
+    /// `record_payment` with an explicit settlement asset.
+    ///
+    /// Validates auth, pause state, amount and the asset (allowlisted and equal
+    /// to the resource's configured asset) before any state is written. `None`
+    /// means default USDC and requires the resource to have no configured asset.
+    /// The asset is stored on the receipt when provided.
+    pub fn record_payment_with_asset(
+        env: Env,
+        settler: Address,
+        receipt_id: String,
+        resource_id: String,
+        payer: Address,
+        amount: i128,
+        tx_hash: String,
+        asset: Option<Address>,
+    ) -> Result<(), Error> {
+        Self::check_payment_args(
+            &env,
+            &settler,
+            &receipt_id,
+            &resource_id,
+            &payer,
+            amount,
+            &tx_hash,
+        )?;
+        Self::check_asset_for_resource(&env, &resource_id, &asset)?;
+        let asset_key = AssetKey::PaymentAsset(receipt_id.clone());
+        Self::write_payment(&env, receipt_id, resource_id, payer, amount, tx_hash)?;
+        if let Some(recorded) = asset {
+            env.storage().persistent().set(&asset_key, &recorded);
+            Self::bump_persistent(&env, &asset_key);
+        }
+        Ok(())
+    }
+
+    /// `buy_lease` with an explicit settlement asset. The asset is validated
+    /// with the same rules as `record_payment_with_asset` before the lease is
+    /// written. Lease records do not persist the asset; the lease amount is
+    /// checked against the resource's tier price as before.
+    pub fn buy_lease_with_asset(
+        env: Env,
+        holder: Address,
+        resource_id: String,
+        tier: LeaseTier,
+        amount: i128,
+        tx_hash: String,
+        asset: Option<Address>,
+    ) -> Result<Lease, Error> {
+        Self::check_asset_for_resource(&env, &resource_id, &asset)?;
+        Self::buy_lease(env, holder, resource_id, tier, amount, tx_hash)
+    }
+
+    // ── Issue #397: pull-based claimable balances ─────────────────────────
+
+    /// Return the claimable balance for `(recipient, asset)`. `asset = None` is
+    /// default USDC. Returns `0` when nothing has accrued. Bumps the entry on read.
+    pub fn get_claimable_balance(env: Env, recipient: Address, asset: Option<Address>) -> i128 {
+        let key = AssetKey::Claimable(recipient, asset);
+        match env.storage().persistent().get::<AssetKey, i128>(&key) {
+            Some(balance) => {
+                Self::bump_persistent(&env, &key);
+                balance
+            }
+            None => 0,
+        }
+    }
+
+    /// Debit `amount` from the caller's claimable balance for `asset` and
+    /// return the remaining balance. Requires the recipient's auth.
+    ///
+    /// Errors `InvalidPaymentAmount` for `amount <= 0` and
+    /// `InsufficientClaimable` when `amount` exceeds the balance. The debit is
+    /// written before the `claimed` event, and Soroban reverts the whole call if
+    /// it fails. This only debits the ledger: the registry holds no funds, so
+    /// the payout itself is made by the settlement system.
+    pub fn claim_balance(
+        env: Env,
+        recipient: Address,
+        asset: Option<Address>,
+        amount: i128,
+    ) -> Result<i128, Error> {
+        recipient.require_auth();
+        if amount <= 0 {
+            return Err(Error::InvalidPaymentAmount);
+        }
+        let key = AssetKey::Claimable(recipient.clone(), asset.clone());
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if amount > balance {
+            return Err(Error::InsufficientClaimable);
+        }
+        let remaining = balance - amount;
+        if remaining == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &remaining);
+            Self::bump_persistent(&env, &key);
+        }
+        env.events().publish(
+            (symbol_short!("claimed"), recipient),
+            (asset, amount, remaining),
+        );
+        Ok(remaining)
+    }
+
+    // ── Issue #399: batch TTL maintenance for keepers ─────────────────────
+
+    /// Read the network's entry TTL ceiling and the registry batch cap, so a
+    /// keeper can choose valid `threshold` and `extend_to` values.
+    pub fn registry_ttl_limits(env: Env) -> TtlLimits {
+        TtlLimits {
+            max_ttl: env.storage().max_ttl(),
+            max_batch: MAX_TTL_BATCH,
+        }
+    }
+
+    /// Extend the persistent TTL of up to `MAX_TTL_BATCH` resources in one
+    /// call, with the resources' metadata pointers. Permissionless: any keeper
+    /// may call it.
+    ///
+    /// Returns one [`TtlExtendResult`] per input id, in input order. Ids with no
+    /// stored resource and tombstoned resources are reported `extended = false`
+    /// and skipped, without failing the batch.
+    ///
+    /// Errors: `EmptyTtlBatch` for an empty list, `BatchTooLarge` above the cap,
+    /// and `InvalidTtlBounds` for bad bounds (see `validate_ttl_bounds`).
+    pub fn extend_resources_ttl_many(
+        env: Env,
+        ids: Vec<String>,
+        threshold: u32,
+        extend_to: u32,
+    ) -> Result<Vec<TtlExtendResult>, Error> {
+        if ids.is_empty() {
+            return Err(Error::EmptyTtlBatch);
+        }
+        if ids.len() > MAX_TTL_BATCH {
+            return Err(Error::BatchTooLarge);
+        }
+        Self::validate_ttl_bounds(&env, threshold, extend_to)?;
+
+        let mut results: Vec<TtlExtendResult> = Vec::new(&env);
+        for id in ids.iter() {
+            let key = DataKey::Resource(id.clone());
+            let extended = match env.storage().persistent().get::<DataKey, Resource>(&key) {
+                Some(resource) if resource.state != ResourceState::Tombstoned => {
+                    env.storage()
+                        .persistent()
+                        .extend_ttl(&key, threshold, extend_to);
+                    let pointers_key = DataKey::MetadataPointers(id.clone());
+                    if env.storage().persistent().has(&pointers_key) {
+                        env.storage()
+                            .persistent()
+                            .extend_ttl(&pointers_key, threshold, extend_to);
+                    }
+                    true
+                }
+                _ => false,
+            };
+            results.push_back(TtlExtendResult { id, extended });
+        }
+        Ok(results)
+    }
+
+    /// Extend the instance storage TTL, which holds the registry's global
+    /// counters (`Count`, `ListedCount`) and configuration. Permissionless.
+    /// Validates bounds with `validate_ttl_bounds` and extends nothing otherwise.
+    pub fn extend_registry_instance_ttl(
+        env: Env,
+        threshold: u32,
+        extend_to: u32,
+    ) -> Result<(), Error> {
+        Self::validate_ttl_bounds(&env, threshold, extend_to)?;
+        env.storage().instance().extend_ttl(threshold, extend_to);
+        Ok(())
+    }
+
+    /// Extend the persistent TTL of the global resource index slots
+    /// `start .. start + limit` (clamped to `Count`). Permissionless. Returns
+    /// how many slots were extended, so a keeper can page through the whole
+    /// index with bounded calls.
+    ///
+    /// Errors: `EmptyTtlBatch` if `limit` is zero, `BatchTooLarge` if `limit`
+    /// exceeds `MAX_TTL_BATCH`, and `InvalidTtlBounds` for bad bounds.
+    pub fn extend_index_ttl_range(
+        env: Env,
+        start: u32,
+        limit: u32,
+        threshold: u32,
+        extend_to: u32,
+    ) -> Result<u32, Error> {
+        if limit == 0 {
+            return Err(Error::EmptyTtlBatch);
+        }
+        if limit > MAX_TTL_BATCH {
+            return Err(Error::BatchTooLarge);
+        }
+        Self::validate_ttl_bounds(&env, threshold, extend_to)?;
+
+        let count: u32 = env.storage().instance().get(&DataKey::Count).unwrap_or(0);
+        let end = start.saturating_add(limit).min(count);
+        let mut extended: u32 = 0;
+        for i in start..end {
+            let key = DataKey::Index(i);
+            if env.storage().persistent().has(&key) {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, threshold, extend_to);
+                extended += 1;
+            }
+        }
+        Ok(extended)
+    }
+
+    /// Shared bound check for every TTL extension: `0 < extend_to`,
+    /// `threshold <= extend_to`, and `extend_to <= max_ttl`.
+    fn validate_ttl_bounds(env: &Env, threshold: u32, extend_to: u32) -> Result<(), Error> {
+        if extend_to == 0 || threshold > extend_to || extend_to > env.storage().max_ttl() {
+            return Err(Error::InvalidTtlBounds);
+        }
         Ok(())
     }
 
@@ -5909,6 +6378,134 @@ impl VaultRegistry {
         Self::validate_resource_id(resource_id)?;
         Self::validate_payment_amount(amount)?;
         Self::validate_tx_hash(tx_hash)
+    }
+
+    /// Accrue a settled payment's shares to claimable balances (#397).
+    ///
+    /// Credits the payment's creator with `creator_remainder`, the royalty
+    /// recipient (the resource override, else the global fee recipient) with
+    /// `royalty_fee`, and the global fee recipient with `recipient_fee`.
+    /// `destination_fee` (burn or charity) is not claimable. A share with no
+    /// recipient is not accrued.
+    fn credit_settlement_balances(
+        env: &Env,
+        receipt_id: &String,
+        resource_id: &String,
+        amount: i128,
+    ) -> Result<(), Error> {
+        let asset: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&AssetKey::PaymentAsset(receipt_id.clone()));
+        let creator: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PaymentRecipient(receipt_id.clone()));
+        let resource: Option<Resource> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Resource(resource_id.clone()));
+        let fee_recipient = env
+            .storage()
+            .instance()
+            .get::<DataKey, FeeConfig>(&DataKey::FeeConfig)
+            .and_then(|config| config.fee_recipient);
+        let royalty_recipient = resource
+            .and_then(|r| r.royalty_recipient)
+            .or_else(|| fee_recipient.clone());
+        let include_royalty = !Self::royalty_opt_out(env, resource_id);
+        let split = fee_split_preview::compute_with_royalty(env, amount, include_royalty)?;
+
+        if let Some(creator) = creator {
+            Self::credit_claimable(env, &creator, &asset, split.creator_remainder)?;
+        }
+        if let Some(royalty) = royalty_recipient {
+            Self::credit_claimable(env, &royalty, &asset, split.royalty_fee)?;
+        }
+        if let Some(fee) = fee_recipient {
+            Self::credit_claimable(env, &fee, &asset, split.recipient_fee)?;
+        }
+        Ok(())
+    }
+
+    fn credit_claimable(
+        env: &Env,
+        recipient: &Address,
+        asset: &Option<Address>,
+        amount: i128,
+    ) -> Result<(), Error> {
+        if amount <= 0 {
+            return Ok(());
+        }
+        let key = AssetKey::Claimable(recipient.clone(), asset.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let next = current
+            .checked_add(amount)
+            .ok_or(Error::ArithmeticOverflow)?;
+        env.storage().persistent().set(&key, &next);
+        Self::bump_persistent(env, &key);
+        Ok(())
+    }
+
+    /// Take the reentrancy lock for a guarded entry point (#398). Fails with
+    /// `ReentrantCall` if it is already held. The lock lives in temporary
+    /// storage and is released by `exit_guard` on every path, including errors.
+    fn enter_guard(env: &Env) -> Result<(), Error> {
+        let key = AuxKey::ReentrancyLock;
+        if env.storage().temporary().has(&key) {
+            return Err(Error::ReentrantCall);
+        }
+        env.storage().temporary().set(&key, &true);
+        Ok(())
+    }
+
+    fn exit_guard(env: &Env) {
+        env.storage().temporary().remove(&AuxKey::ReentrancyLock);
+    }
+
+    fn load_supported_assets(env: &Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&AssetKey::SupportedAssets)
+            .unwrap_or_else(|| Vec::new(env))
+    }
+
+    fn asset_in(assets: &Vec<Address>, asset: &Address) -> bool {
+        assets.iter().any(|listed| listed == *asset)
+    }
+
+    fn configured_asset(env: &Env, resource_id: &String) -> Option<Address> {
+        env.storage()
+            .persistent()
+            .get(&AssetKey::ResourceAsset(resource_id.clone()))
+    }
+
+    /// Reject a payment or lease whose asset does not match the resource's
+    /// configuration. Runs before any state is written.
+    fn check_asset_for_resource(
+        env: &Env,
+        resource_id: &String,
+        asset: &Option<Address>,
+    ) -> Result<(), Error> {
+        let configured = Self::configured_asset(env, resource_id);
+        match asset {
+            None => {
+                if configured.is_some() {
+                    Err(Error::AssetMismatch)
+                } else {
+                    Ok(())
+                }
+            }
+            Some(supplied) => {
+                if !Self::asset_in(&Self::load_supported_assets(env), supplied) {
+                    return Err(Error::AssetNotSupported);
+                }
+                if configured.as_ref() != Some(supplied) {
+                    return Err(Error::AssetMismatch);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Store a new `Escrowed` receipt with its secondary indexes and emit the

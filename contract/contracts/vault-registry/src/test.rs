@@ -4915,6 +4915,8 @@ fn full_workflow_emits_exactly_the_documented_events() {
     record(&env, &client, &mut observed);
     client.settle_payment(&settler, &workflow_receipt); // -> "settle"
     record(&env, &client, &mut observed);
+    client.claim_balance(&bob, &None, &1i128); // -> "claimed" (creator remainder accrued on settle)
+    record(&env, &client, &mut observed);
     client.set_refund_window(&admin2, &(2 * DAY_IN_LEDGERS)); // -> "refwin"
     record(&env, &client, &mut observed);
     client.record_creator_refund(
