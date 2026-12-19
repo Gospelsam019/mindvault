@@ -99,6 +99,9 @@ import {
   runCancellable,
 } from "./toolCancellation.js";
 import { Mutex } from "./mutex.js";
+import { withStateFileLock } from "./stateFileLock.js";
+import { buildIntegrityCheck, type IntegrityCheck } from "./integrityCheck.js";
+import { fixtureFetchFromEnv } from "./fixtureCassette.js";
 import { exportReceiptsTool } from "./receipts.js";
 import { debugBundleTool } from "./debugBundle.js";
 import { supportBundleTool } from "./supportBundle.js";
@@ -359,9 +362,12 @@ export function _setMockMode(on: boolean): void {
   if (on) process.env.MINDVAULT_MOCK = "1";
   else delete process.env.MINDVAULT_MOCK;
 }
+const liveFetch: typeof fetch = (input, init) => fetch(input as RequestInfo | URL, init);
+// MCP_FIXTURE_MODE=record|replay routes HTTP and JSON-RPC through a cassette (#430).
+// Mock mode takes precedence and ignores the fixture mode.
 const httpFetch: typeof fetch = MOCK
   ? createMockFetch(() => currentWallet()?.publicKey)
-  : (input, init) => fetch(input as RequestInfo | URL, init);
+  : (fixtureFetchFromEnv(liveFetch) ?? liveFetch);
 
 const TIMEOUTS = resolveTimeouts(process.env);
 const TOOL_TIMEOUTS = resolveToolTimeouts(process.env).overrides;
@@ -406,6 +412,8 @@ function sorobanRpcFetch(init: RequestInit, label: string): Promise<Response> {
 
 const STATE_DIR = join(homedir(), ".mindvault");
 const STATE_FILE = join(STATE_DIR, "state.json");
+/** Cross-process lock guarding read-modify-write of STATE_FILE (#427). */
+const STATE_LOCK_FILE = join(STATE_DIR, "state.lock");
 
 let profiles: Record<string, WalletProfile> = {};
 let activeProfileName: string = DEFAULT_PROFILE;
@@ -2734,6 +2742,41 @@ async function publish(
   return JSON.stringify(summary, null, 2);
 }
 
+/**
+ * Check delivered content against the on-chain hash anchor (#429). Never
+ * throws: a mismatch or a failed lookup is reported in the result, and the
+ * caller still records the payment receipt.
+ */
+async function verifyDeliveredContent(
+  resourceId: string,
+  delivered: string,
+  enabled: boolean,
+): Promise<IntegrityCheck> {
+  if (!enabled || _isMock()) {
+    return buildIntegrityCheck({ delivered, expectedRaw: null, verifyIntegrity: enabled });
+  }
+  let anchor: string | null = null;
+  let lookupError: string | null = null;
+  try {
+    anchor = await getAttestationHash({
+      contractId: REGISTRY_CONTRACT_ID,
+      rpcUrl: SOROBAN_RPC_URL,
+      networkPassphrase: REGISTRY_NETWORK_PASSPHRASE,
+      resourceId,
+    });
+  } catch (err) {
+    lookupError = safeErrorMessage(err);
+  }
+  const check = buildIntegrityCheck({ delivered, expectedRaw: anchor, verifyIntegrity: true });
+  if (lookupError !== null && check.status === "unanchored") {
+    return {
+      ...check,
+      message: `Could not read the on-chain hash for "${resourceId}" (${lookupError}); the delivered content was not verified.`,
+    };
+  }
+  return check;
+}
+
 export async function buy(
   resourceId: string,
   dryRun?: boolean,
@@ -2745,6 +2788,7 @@ export async function buy(
   intervalMs?: unknown,
   idempotencyKey?: string,
   waitPolicy?: unknown,
+  verifyIntegrity?: boolean,
 ): Promise<string> {
   if (dryRun) {
     const initialDryRun = dryRunBuy(
@@ -2859,7 +2903,21 @@ export async function buy(
       data: text,
     });
   }
-  const afterData = await res.json();
+  const deliveredText = await res.text();
+  const afterData = JSON.parse(deliveredText);
+  const integrityCheck = await verifyDeliveredContent(
+    resourceId,
+    deliveredText,
+    verifyIntegrity !== false,
+  );
+  if (integrityCheck.status === "mismatch") {
+    const alert = `Integrity mismatch for "${resourceId}": ${integrityCheck.message} expected ${integrityCheck.expectedHash}, got ${integrityCheck.actualHash}.`;
+    logger.error(`MindVault MCP: ${alert}`);
+    logToolError("mindvault_buy", 0, new Error(alert), {
+      resourceId,
+      errorCategory: "integrity_mismatch",
+    });
+  }
   const txHash = afterData.txHash || null;
   const receipt =
     afterData.receipt && typeof afterData.receipt === "object" ? afterData.receipt : null;
@@ -2961,6 +3019,7 @@ export async function buy(
     changedFields: beforeState ? ["purchased"] : ["id", "title", "price", "accessUrl", "purchased"],
     txHash,
     settlement,
+    integrityCheck,
   };
 
   await onProgress?.(4 + settleProgressEmitted, 4 + settleProgressTotal, "Done");
@@ -4628,6 +4687,7 @@ async function dispatchToolOutcome(
               args.intervalMs,
               optionalString(dryRunArgs, "idempotencyKey"),
               args.waitPolicy,
+              typeof args.verifyIntegrity === "boolean" ? args.verifyIntegrity : undefined,
             ),
         );
       case "mindvault_buy_lease":
@@ -4786,7 +4846,9 @@ async function dispatchToolOutcome(
   };
 
   if (STATE_MUTATING_TOOLS.has(name)) {
-    return stateMutex.runExclusive(execute);
+    // In-process FIFO first, then the on-disk lock so other MCP processes
+    // sharing this state directory serialize too (#427).
+    return stateMutex.runExclusive(() => withStateFileLock(STATE_LOCK_FILE, execute));
   }
   return execute();
 }

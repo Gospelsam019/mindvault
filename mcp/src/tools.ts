@@ -566,6 +566,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "boolean",
           description: "Dry-run flag.",
         },
+        verifyIntegrity: {
+          type: "boolean",
+          description:
+            "Hash the delivered content (SHA-256) and compare it with the on-chain hash anchor. Defaults to true. The result is reported in integrityCheck; a mismatch is warned and audit-logged, and the receipt is still recorded.",
+        },
       },
       required: ["resourceId"],
     },
