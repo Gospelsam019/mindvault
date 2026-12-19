@@ -11627,3 +11627,4 @@ include!("test/attestation_hash_memoization.rs");
 include!("test/scheduled_pause.rs");
 include!("test/top_tags.rs");
 include!("test/metadata_pointers.rs");
+include!("test/budget_benchmarks.rs");
