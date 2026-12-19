@@ -13,6 +13,7 @@
 extern crate alloc;
 
 mod anchor_status;
+mod events;
 mod attestation_hash;
 mod capability_version;
 mod role_events;
@@ -1056,6 +1057,8 @@ pub enum AuxKey {
     /// Cumulative resale royalty capture audit summary for a resource. Value
     /// type: `ResaleRoyaltySummary`.
     ResaleRoyaltySummary(String),
+    /// Migration window state (`MigrationState`). Absent until `begin_migration`.
+    MigrationState,
 }
 
 /// Payload of every role grant/revoke event (`addverif`/`rmverif`,
@@ -1467,6 +1470,12 @@ pub enum Error {
     /// A `repair_index_chunk` cursor exceeded the current `Count`, which would
     /// claim index slots the repair never wrote.
     InvalidRepairCursor = 54,
+    /// An import or digest-related call was made before `begin_migration`.
+    MigrationNotActive = 55,
+    /// The migration window is finalized; import entrypoints are permanently closed.
+    MigrationFinalized = 56,
+    /// A migrated record failed schema, revision, listing or tag integrity checks.
+    MigrationIntegrityFailed = 57,
 }
 
 mod admin_nomination_cancel;
@@ -1482,6 +1491,9 @@ pub use resale_royalty::{
 };
 mod role_inventory;
 pub use role_inventory::{RoleKind, RolePage, MAX_ROLE_MEMBERS, ROLE_PAGE_CAP};
+mod math;
+mod migration;
+pub use migration::{MigrationState, MIGRATION_DIGEST_DOMAIN};
 
 #[contract]
 pub struct VaultRegistry;
@@ -1662,7 +1674,7 @@ impl VaultRegistry {
         resource.price = new_price;
         Self::save(&env, &mut resource);
         env.events().publish(
-            (symbol_short!("setprice"),),
+            (crate::events::TOPIC_SETPRICE,),
             PriceUpdated {
                 id,
                 old_price,
@@ -1719,7 +1731,7 @@ impl VaultRegistry {
             resource.price = new_price;
             Self::save(&env, &mut resource);
             env.events().publish(
-                (symbol_short!("setprice"),),
+                (crate::events::TOPIC_SETPRICE,),
                 PriceUpdated {
                     id,
                     old_price,
@@ -1770,7 +1782,7 @@ impl VaultRegistry {
             .persistent()
             .remove(&DataKey::MetadataPointers(id.clone()));
         env.events().publish(
-            (symbol_short!("updmeta"), id.clone()),
+            (crate::events::TOPIC_UPDMETA, id.clone()),
             MetadataUpdateEvent {
                 id,
                 old_metadata,
@@ -1795,7 +1807,7 @@ impl VaultRegistry {
         resource.frozen = true;
         resource.metadata_frozen_at = Some(env.ledger().sequence());
         Self::save(&env, &mut resource);
-        env.events().publish((symbol_short!("freeze"), id), ());
+        env.events().publish((crate::events::TOPIC_FREEZE, id), ());
         Ok(())
     }
 
@@ -1850,7 +1862,7 @@ impl VaultRegistry {
             resource.metadata = primary_pointer.clone();
             Self::save(&env, &mut resource);
             env.events().publish(
-                (symbol_short!("updmeta"), id.clone()),
+                (crate::events::TOPIC_UPDMETA, id.clone()),
                 MetadataUpdateEvent {
                     id: id.clone(),
                     old_metadata,
@@ -1865,7 +1877,7 @@ impl VaultRegistry {
         let key = DataKey::MetadataPointers(id.clone());
         env.storage().persistent().set(&key, &record);
         Self::bump_persistent(&env, &key);
-        env.events().publish((symbol_short!("setptrs"), id), record);
+        env.events().publish((crate::events::TOPIC_SETPTRS, id), record);
         Ok(())
     }
 
@@ -1964,7 +1976,7 @@ impl VaultRegistry {
         Self::bump_persistent(&env, &hist_key);
 
         env.events().publish(
-            (symbol_short!("verify"), id),
+            (crate::events::TOPIC_VERIFY, id),
             (old_status, status, stored_attestation_hash),
         );
         Ok(())
@@ -2044,7 +2056,7 @@ impl VaultRegistry {
         Self::bump_persistent(&env, &hist_key);
 
         env.events().publish(
-            (symbol_short!("attrevk"), id),
+            (crate::events::TOPIC_ATTREVK, id),
             (verifier, normalized_reason),
         );
         Ok(())
@@ -2173,7 +2185,7 @@ impl VaultRegistry {
 
         // Emit event with both previous and next tags for indexer reconciliation
         env.events()
-            .publish((symbol_short!("settags"), id), (prev_tags, norm_tags));
+            .publish((crate::events::TOPIC_SETTAGS, id), (prev_tags, norm_tags));
         Ok(())
     }
 
@@ -2199,7 +2211,7 @@ impl VaultRegistry {
         Self::save(&env, &mut resource);
 
         env.events()
-            .publish((symbol_short!("setroyal"), id), (old_recipient, recipient));
+            .publish((crate::events::TOPIC_SETROYAL, id), (old_recipient, recipient));
         Ok(())
     }
 
@@ -2218,7 +2230,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &disabled);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("setroyoff"), id), (old, disabled));
+            .publish((crate::events::TOPIC_SETROYOFF, id), (old, disabled));
         Ok(())
     }
 
@@ -2290,7 +2302,7 @@ impl VaultRegistry {
         }
 
         env.events().publish(
-            (symbol_short!("transfer"), id.clone()),
+            (crate::events::TOPIC_TRANSFER, id.clone()),
             (previous_owner.clone(), new_creator.clone()),
         );
         resale_royalty::on_ownership_transfer(
@@ -2316,7 +2328,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &new_creator);
         Self::bump_persistent(&env, &key);
         env.events().publish(
-            (symbol_short!("propose"), id),
+            (crate::events::TOPIC_PROPOSE, id),
             (resource.creator, new_creator),
         );
         Ok(())
@@ -2349,7 +2361,7 @@ impl VaultRegistry {
         env.storage().persistent().remove(&key);
 
         env.events().publish(
-            (symbol_short!("transfer"), id.clone()),
+            (crate::events::TOPIC_TRANSFER, id.clone()),
             (previous_owner.clone(), pending_owner.clone()),
         );
         resale_royalty::on_ownership_transfer(
@@ -2396,7 +2408,7 @@ impl VaultRegistry {
 
         env.storage().persistent().remove(&key);
         env.events()
-            .publish((symbol_short!("cancel"), id), resource.creator);
+            .publish((crate::events::TOPIC_CANCEL, id), resource.creator);
         Ok(())
     }
 
@@ -2420,12 +2432,12 @@ impl VaultRegistry {
         if resource.state == next {
             Self::save(&env, &mut resource);
             env.events()
-                .publish((symbol_short!("setlisted"), id), (old_listed, listed));
+                .publish((crate::events::TOPIC_SETLISTED, id), (old_listed, listed));
             return Ok(());
         }
         Self::transition_creator_state(&env, &mut resource, next)?;
         env.events()
-            .publish((symbol_short!("setlisted"), id), (old_listed, listed));
+            .publish((crate::events::TOPIC_SETLISTED, id), (old_listed, listed));
         Ok(())
     }
 
@@ -2464,7 +2476,7 @@ impl VaultRegistry {
         ) {
             return Err(Error::InvalidLifecycleTransition);
         }
-        Self::transition_state(&env, &mut resource, ResourceState::Disputed);
+        Self::apply_lifecycle_transition(&env, &mut resource, ResourceState::Disputed);
         Ok(())
     }
 
@@ -2487,7 +2499,7 @@ impl VaultRegistry {
         {
             return Err(Error::InvalidLifecycleTransition);
         }
-        Self::transition_state(&env, &mut resource, state);
+        Self::apply_lifecycle_transition(&env, &mut resource, state);
         Ok(())
     }
 
@@ -2529,9 +2541,9 @@ impl VaultRegistry {
         if resource.state != ResourceState::Disputed {
             return Err(Error::InvalidLifecycleTransition);
         }
-        Self::transition_state(&env, &mut resource, ResourceState::Delisted);
+        Self::apply_lifecycle_transition(&env, &mut resource, ResourceState::Delisted);
         env.events().publish(
-            (symbol_short!("emdelist"), id.clone()),
+            (crate::events::TOPIC_EMDELIST, id.clone()),
             EmergencyDelistEvent { id, admin, reason },
         );
         Ok(())
@@ -2584,8 +2596,8 @@ impl VaultRegistry {
         if resource.dispute_flag.is_flagged() {
             return Err(Error::InvalidLifecycleTransition);
         }
-        Self::transition_state(&env, &mut resource, ResourceState::Listed);
-        env.events().publish((symbol_short!("reactive"), id), ());
+        Self::apply_lifecycle_transition(&env, &mut resource, ResourceState::Listed);
+        env.events().publish((crate::events::TOPIC_REACTIVE, id), ());
         Ok(())
     }
 
@@ -2619,7 +2631,7 @@ impl VaultRegistry {
         if env.storage().persistent().has(&pending_transfer_key) {
             env.storage().persistent().remove(&pending_transfer_key);
         }
-        Self::transition_state(&env, &mut resource, ResourceState::Tombstoned);
+        Self::apply_lifecycle_transition(&env, &mut resource, ResourceState::Tombstoned);
         Ok(())
     }
 
@@ -3011,7 +3023,7 @@ impl VaultRegistry {
             Self::bump_persistent(&env, &tag_key);
         }
 
-        env.events().publish((symbol_short!("retagidx"),), len);
+        env.events().publish((crate::events::TOPIC_RETAGIDX,), len);
         Ok(())
     }
 
@@ -3193,7 +3205,7 @@ impl VaultRegistry {
             .set(&DataKey::NetworkId, &network_id);
         Self::bump_instance(&env);
         env.events()
-            .publish((symbol_short!("netinit"),), network_id);
+            .publish((crate::events::TOPIC_NETINIT,), network_id);
         Ok(())
     }
 
@@ -3274,7 +3286,7 @@ impl VaultRegistry {
             Self::bump_instance(&env);
             role_events::publish_rotation(
                 &env,
-                symbol_short!("setadmin"),
+                crate::events::TOPIC_SETADMIN,
                 new_admin.clone(),
                 None,
                 Some(new_admin),
@@ -3329,7 +3341,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
         role_events::publish_rotation(
             &env,
-            symbol_short!("nomadmin"),
+            crate::events::TOPIC_NOMADMIN,
             stored_admin.clone(),
             Some(stored_admin),
             Some(new_admin),
@@ -3392,7 +3404,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
         role_events::publish_rotation(
             &env,
-            symbol_short!("accadmin"),
+            crate::events::TOPIC_ACCADMIN,
             new_admin.clone(),
             previous_admin,
             Some(new_admin),
@@ -3438,14 +3450,14 @@ impl VaultRegistry {
         Self::bump_instance(&env);
         role_events::publish_rotation(
             &env,
-            symbol_short!("setadmin"),
+            crate::events::TOPIC_SETADMIN,
             admin.clone(),
             None,
             Some(admin),
         );
         role_events::publish_rotation(
             &env,
-            symbol_short!("setrecov"),
+            crate::events::TOPIC_SETRECOV,
             admin_actor,
             None,
             Some(recovery_admin),
@@ -3494,7 +3506,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
         role_events::publish_rotation(
             &env,
-            symbol_short!("setrecov"),
+            crate::events::TOPIC_SETRECOV,
             admin,
             previous_recovery,
             recovery_admin,
@@ -3529,7 +3541,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
         role_events::publish_rotation(
             &env,
-            symbol_short!("recover"),
+            crate::events::TOPIC_RECOVER,
             recovery,
             Some(old_admin),
             Some(new_admin),
@@ -3556,7 +3568,7 @@ impl VaultRegistry {
         env.storage().instance().remove(&DataKey::PauseUntil);
         Self::bump_instance(&env);
         env.events()
-            .publish((symbol_short!("pause"), admin.clone()), (paused, admin));
+            .publish((crate::events::TOPIC_PAUSE, admin.clone()), (paused, admin));
         Ok(())
     }
 
@@ -3579,11 +3591,11 @@ impl VaultRegistry {
         }
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("pause"), admin.clone()),
+            (crate::events::TOPIC_PAUSE, admin.clone()),
             (active, admin.clone()),
         );
         env.events().publish(
-            (Symbol::new(&env, "pause_until"), admin.clone()),
+            (crate::events::topic_pause_until(&env), admin.clone()),
             (pause_until, admin),
         );
         Ok(())
@@ -3634,7 +3646,7 @@ impl VaultRegistry {
             .set(&AuxKey::PaymentsPaused, &paused);
         Self::bump_instance(&env);
         env.events()
-            .publish((symbol_short!("paypause"), admin.clone()), (paused, admin));
+            .publish((crate::events::TOPIC_PAYPAUSE, admin.clone()), (paused, admin));
         Ok(())
     }
 
@@ -3697,7 +3709,7 @@ impl VaultRegistry {
         Self::remove_verifier_internal(&env, &admin, old_verifier.clone());
         Self::add_verifier_internal(&env, &admin, new_verifier.clone());
         env.events().publish(
-            (symbol_short!("verrot"), old_verifier.clone()),
+            (crate::events::TOPIC_VERROT, old_verifier.clone()),
             VerifierRotation {
                 old_verifier,
                 new_verifier,
@@ -3782,7 +3794,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
 
         env.events()
-            .publish((symbol_short!("reindex"), old_count), len);
+            .publish((crate::events::TOPIC_REINDEX, old_count), len);
         Ok(())
     }
 
@@ -3865,7 +3877,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
 
         env.events()
-            .publish((symbol_short!("reindex"), old_count), end);
+            .publish((crate::events::TOPIC_REINDEX, old_count), end);
         Ok(end)
     }
 
@@ -3921,7 +3933,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
 
         env.events().publish(
-            (symbol_short!("setfee"),),
+            (crate::events::TOPIC_SETFEE,),
             FeeConfigUpdated {
                 old_config,
                 new_config: config,
@@ -3963,7 +3975,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
 
         env.events().publish(
-            (symbol_short!("setfee"),),
+            (crate::events::TOPIC_SETFEE,),
             FeeConfigUpdated {
                 old_config,
                 new_config: config,
@@ -3990,7 +4002,7 @@ impl VaultRegistry {
             .set(&DataKey::FeeDestination, &config);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("setdest"),),
+            (crate::events::TOPIC_SETDEST,),
             FeeDestinationUpdated {
                 old_destination,
                 new_destination: config,
@@ -4088,7 +4100,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &terms_hash);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("setterms"), creator), terms_hash);
+            .publish((crate::events::TOPIC_SETTERMS, creator), terms_hash);
         Ok(())
     }
 
@@ -4113,7 +4125,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &terms_hash);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("setregt"),), terms_hash);
+            .publish((crate::events::TOPIC_SETREGT,), terms_hash);
         Ok(())
     }
 
@@ -4131,7 +4143,7 @@ impl VaultRegistry {
             .set(&DataKey::Settler(settler.clone()), &true);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("addsettlr"), settler.clone()),
+            (crate::events::TOPIC_ADDSETTLR, settler.clone()),
             RoleChange {
                 admin: admin,
                 target: settler,
@@ -4151,7 +4163,7 @@ impl VaultRegistry {
             .set(&DataKey::Settler(settler.clone()), &false);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("rmsettlr"), settler.clone()),
+            (crate::events::TOPIC_RMSETTLR, settler.clone()),
             RoleChange {
                 admin: admin,
                 target: settler,
@@ -4167,6 +4179,53 @@ impl VaultRegistry {
             .instance()
             .get(&DataKey::Settler(address))
             .unwrap_or(false)
+    }
+
+    // ─── Verifiable full-state migration (#413) ───────────────────────────────
+
+    /// Open the admin-only migration import window. Idempotent while the window
+    /// is open; refused with `MigrationFinalized` once finalized.
+    pub fn begin_migration(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        migration::begin(&env, &admin)
+    }
+
+    /// Import one full `Resource` record during an open migration window.
+    /// Records must arrive in source catalog order so destination catalog
+    /// indexes match the source. Fails with `MigrationNotActive` before
+    /// `begin_migration`, `MigrationFinalized` after `finalize_migration`, and
+    /// `MigrationIntegrityFailed` for inconsistent records.
+    pub fn import_migrated_resource(
+        env: Env,
+        admin: Address,
+        resource: Resource,
+    ) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        migration::import(&env, resource)
+    }
+
+    /// Permanently close the migration import window. Irreversible.
+    pub fn finalize_migration(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        migration::finalize(&env, &admin)
+    }
+
+    /// The current migration state, or `None` if no migration has begun.
+    pub fn migration_state(env: Env) -> Option<MigrationState> {
+        migration::read_state(&env)
+    }
+
+    /// Deterministic SHA-256 chain digest over the catalog page starting at
+    /// `start_id` with at most `limit` entries (capped at `LIST_PAGE_CAP`).
+    /// Returns `(digest, next_start_id)`; `next_start_id` is `None` on the last
+    /// page. Compare source and destination digests page by page to verify a
+    /// migration.
+    pub fn export_state_digest_page(
+        env: Env,
+        start_id: u32,
+        limit: u32,
+    ) -> Result<(BytesN<32>, Option<u32>), Error> {
+        migration::export_page(&env, start_id, limit)
     }
 
     // ─── Escrow-ready payment state ───────────────────────────────────────────
@@ -4186,7 +4245,7 @@ impl VaultRegistry {
             .set(&DataKey::RefundWindow, &window_ledgers);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("refwin"), admin),
+            (crate::events::TOPIC_REFWIN, admin),
             (old_window, window_ledgers),
         );
         Ok(())
@@ -4343,7 +4402,7 @@ impl VaultRegistry {
         }
 
         env.events()
-            .publish((symbol_short!("settle"), receipt_id), receipt);
+            .publish((crate::events::TOPIC_SETTLE, receipt_id), receipt);
         Ok(())
     }
 
@@ -4527,7 +4586,7 @@ impl VaultRegistry {
         if env.storage().persistent().has(&key) {
             Self::bump_persistent(&env, &key);
         }
-        Ok(payment.amount.saturating_sub(refunded))
+        Ok(math::remaining_refundable(payment.amount, refunded))
     }
 
     /// Exclusive ledger deadline for creator refunds of a settled payment.
@@ -4652,7 +4711,7 @@ impl VaultRegistry {
             if attempts.attempts >= MAX_ANCHOR_ATTEMPTS {
                 // Emitted once per pair, on the attempt that reaches the cap.
                 env.events()
-                    .publish((symbol_short!("anchrxhst"), resource_id, buyer), attempts);
+                    .publish((crate::events::TOPIC_ANCHRXHST, resource_id, buyer), attempts);
             }
             return Ok(false);
         }
@@ -4973,7 +5032,7 @@ impl VaultRegistry {
             .set(&DataKey::Moderator(moderator.clone()), &true);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("addmod"), moderator.clone()),
+            (crate::events::TOPIC_ADDMOD, moderator.clone()),
             RoleChange {
                 admin: admin,
                 target: moderator,
@@ -4993,7 +5052,7 @@ impl VaultRegistry {
             .set(&DataKey::Moderator(moderator.clone()), &false);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("rmmod"), moderator.clone()),
+            (crate::events::TOPIC_RMMOD, moderator.clone()),
             RoleChange {
                 admin: admin,
                 target: moderator,
@@ -5044,7 +5103,7 @@ impl VaultRegistry {
         Self::save(&env, &mut resource);
         Self::record_flag_moderator(&env, &id, &moderator);
         env.events().publish(
-            (symbol_short!("flag"), id.clone()),
+            (crate::events::TOPIC_FLAG, id.clone()),
             FlagEvent {
                 id,
                 moderator,
@@ -5078,7 +5137,7 @@ impl VaultRegistry {
         Self::save(&env, &mut resource);
         Self::record_flag_moderator(&env, &id, &moderator);
         env.events()
-            .publish((symbol_short!("unflag"), id.clone()), id);
+            .publish((crate::events::TOPIC_UNFLAG, id.clone()), id);
         Ok(())
     }
 
@@ -5133,7 +5192,7 @@ impl VaultRegistry {
         Self::record_flag_moderator(&env, &id, &moderator);
 
         env.events()
-            .publish((symbol_short!("flagrsn"), id), (moderator, reason_hash));
+            .publish((crate::events::TOPIC_FLAGRSN, id), (moderator, reason_hash));
         Ok(())
     }
 
@@ -5267,7 +5326,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &lease);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("leasernw"), resource_id), lease.clone());
+            .publish((crate::events::TOPIC_LEASERNW, resource_id), lease.clone());
         Ok(lease)
     }
 
@@ -5330,7 +5389,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &lease);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("leasesetl"), resource_id), lease.clone());
+            .publish((crate::events::TOPIC_LEASESETL, resource_id), lease.clone());
         Ok(lease)
     }
 
@@ -5359,7 +5418,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &lease);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("leaserevk"), resource_id), lease.clone());
+            .publish((crate::events::TOPIC_LEASEREVK, resource_id), lease.clone());
         Ok(lease)
     }
 
@@ -5459,7 +5518,7 @@ impl VaultRegistry {
             Self::bump_persistent(&env, &pointers_key);
         }
         env.events()
-            .publish((symbol_short!("ttlext"), resource_id), ());
+            .publish((crate::events::TOPIC_TTLEXT, resource_id), ());
         Ok(())
     }
 
@@ -5640,7 +5699,7 @@ impl VaultRegistry {
             env.storage().persistent().set(&terms_key, hash);
             Self::bump_persistent(&env, &terms_key);
             env.events().publish(
-                (symbol_short!("setterms"), new_creator.clone()),
+                (crate::events::TOPIC_SETTERMS, new_creator.clone()),
                 hash.clone(),
             );
             Some(hash.clone())
@@ -5658,7 +5717,7 @@ impl VaultRegistry {
 
         // Emit the basic transfer event for callers that only track ownership.
         env.events().publish(
-            (symbol_short!("transfer"), id.clone()),
+            (crate::events::TOPIC_TRANSFER, id.clone()),
             (previous_owner.clone(), new_creator.clone()),
         );
 
@@ -5672,7 +5731,7 @@ impl VaultRegistry {
 
         // Emit the terms-aware event for callers that need the full context.
         env.events().publish(
-            (Symbol::new(&env, "txfrterms"), id.clone()),
+            (crate::events::TOPIC_TXFRTERMS, id.clone()),
             TransferWithTermsEvent {
                 id,
                 previous_owner,
@@ -5813,7 +5872,7 @@ impl VaultRegistry {
         Self::bump_persistent(env, &refund_tx_key);
 
         env.events()
-            .publish((symbol_short!("refund"), refund_id), refund);
+            .publish((crate::events::TOPIC_REFUND, refund_id), refund);
         Ok(())
     }
 
@@ -5998,7 +6057,7 @@ impl VaultRegistry {
         Self::bump_persistent(env, &buyer_res_key);
 
         env.events()
-            .publish((symbol_short!("payment"), receipt_id), receipt.clone());
+            .publish((crate::events::TOPIC_PAYMENT, receipt_id), receipt.clone());
         Ok(receipt)
     }
 
@@ -6193,23 +6252,39 @@ impl VaultRegistry {
         if !allowed {
             return Err(Error::InvalidLifecycleTransition);
         }
-        Self::transition_state(env, resource, next);
+        Self::apply_lifecycle_transition(env, resource, next);
         Ok(())
     }
 
-    fn transition_state(env: &Env, resource: &mut Resource, next: ResourceState) {
-        let was_listed = resource.state == ResourceState::Listed;
+    /// The only place a lifecycle state change is persisted and its listed-count
+    /// indexes are adjusted (#414). Every transition (`set_listed`,
+    /// `freeze_resource`, `open_dispute`, `resolve_dispute`, `emergency_delist`,
+    /// `reactivate_resource`, `tombstone_resource`) goes through here.
+    ///
+    /// Count deltas are derived from the stored prior state, never from the
+    /// caller's intent, so a repeated or same-state transition is a no-op for
+    /// the counters and can never double-decrement `ListedCount` or
+    /// `CreatorListedCount`. Callers still validate the edge before calling.
+    fn apply_lifecycle_transition(env: &Env, resource: &mut Resource, next: ResourceState) {
+        let prev = resource.state;
+        if prev == next {
+            return;
+        }
+        let was_listed = prev == ResourceState::Listed;
         let becomes_listed = next == ResourceState::Listed;
         resource.state = next;
         resource.listed = becomes_listed;
         Self::save(env, resource);
-        // Maintain the listed count indexes, global and per creator.
-        if !was_listed && becomes_listed {
-            Self::bump_listed_count(env, 1);
-            Self::bump_creator_listed_count(env, &resource.creator, 1);
-        } else if was_listed && !becomes_listed {
-            Self::bump_listed_count(env, -1);
-            Self::bump_creator_listed_count(env, &resource.creator, -1);
+        match (was_listed, becomes_listed) {
+            (false, true) => {
+                Self::bump_listed_count(env, 1);
+                Self::bump_creator_listed_count(env, &resource.creator, 1);
+            }
+            (true, false) => {
+                Self::bump_listed_count(env, -1);
+                Self::bump_creator_listed_count(env, &resource.creator, -1);
+            }
+            _ => {}
         }
     }
 
@@ -6524,7 +6599,7 @@ impl VaultRegistry {
             .set(&DataKey::Verifier(verifier.clone()), &true);
         Self::bump_instance(env);
         env.events().publish(
-            (symbol_short!("addverif"), verifier.clone()),
+            (crate::events::TOPIC_ADDVERIF, verifier.clone()),
             RoleChange {
                 admin: admin.clone(),
                 target: verifier,
@@ -6539,7 +6614,7 @@ impl VaultRegistry {
             .set(&DataKey::Verifier(verifier.clone()), &false);
         Self::bump_instance(env);
         env.events().publish(
-            (symbol_short!("rmverif"), verifier.clone()),
+            (crate::events::TOPIC_RMVERIF, verifier.clone()),
             RoleChange {
                 admin: admin.clone(),
                 target: verifier,
@@ -6604,7 +6679,7 @@ impl VaultRegistry {
     fn emit_anchor_failure(env: &Env, failure: AnchorFailure) {
         let resource_id = failure.resource_id.clone();
         env.events()
-            .publish((symbol_short!("anchrfail"), resource_id), failure);
+            .publish((crate::events::TOPIC_ANCHRFAIL, resource_id), failure);
     }
 
     /// Persist an [`AnchorFailure`] for `(resource_id, buyer)` and emit
@@ -6704,7 +6779,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &lease);
         Self::bump_persistent(env, &key);
         env.events()
-            .publish((symbol_short!("lease"), resource_id), lease.clone());
+            .publish((crate::events::TOPIC_LEASE, resource_id), lease.clone());
         Ok(lease)
     }
 
@@ -6740,7 +6815,7 @@ impl VaultRegistry {
             env.storage().persistent().remove(&failure_key);
         }
         env.events()
-            .publish((symbol_short!("anchor"), resource_id), anchor);
+            .publish((crate::events::TOPIC_ANCHOR, resource_id), anchor);
     }
 
     /// Return `ContractPaused` if the emergency pause flag is active.
@@ -7087,13 +7162,13 @@ impl VaultRegistry {
             content_hash,
         };
         env.events()
-            .publish((symbol_short!("register"), id.clone()), event);
+            .publish((crate::events::TOPIC_REGISTER, id.clone()), event);
 
         if let Some(memo) = memo_hash {
             let memo_key = DataKey::MemoHash(id.clone());
             env.storage().persistent().set(&memo_key, &memo);
             Self::bump_persistent(&env, &memo_key);
-            env.events().publish((symbol_short!("regmemo"), id), memo);
+            env.events().publish((crate::events::TOPIC_REGMEMO, id), memo);
         }
         Ok(())
     }
