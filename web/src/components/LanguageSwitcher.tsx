@@ -4,9 +4,11 @@ import { useTranslation } from "react-i18next";
 export function LanguageSwitcher() {
   const { i18n } = useTranslation();
 
+  const currentLanguage = i18n.language?.startsWith("es") ? "es" : "en";
+  const nextLanguage = currentLanguage === "en" ? "es" : "en";
+
   const toggleLanguage = () => {
-    const next = i18n.language === "en" ? "es" : "en";
-    i18n.changeLanguage(next);
+    i18n.changeLanguage(nextLanguage);
   };
 
   return (

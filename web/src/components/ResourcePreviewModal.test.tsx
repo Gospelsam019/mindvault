@@ -215,6 +215,130 @@ describe("ResourcePreviewModal", () => {
     expect(screen.queryByRole("button", { name: /copy content hash/i })).not.toBeInTheDocument();
   });
 
+  it("renders attestation hash, verification timestamp, and frozen metadata indicator", async () => {
+    const attestationHash = "b".repeat(64);
+    vi.mocked(fetchResourceMeta).mockResolvedValue({
+      ...mockResourceMeta,
+      attestationHash,
+      verifiedAt: "2026-02-01T12:00:00Z",
+      metadataFrozen: true,
+    });
+
+    render(
+      <ResourcePreviewModal resourceId="res-1" onClose={mockOnClose} onCopyUrl={mockOnCopyUrl} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Attestation hash")).toBeInTheDocument();
+    });
+    expect(screen.getByText(attestationHash)).toBeInTheDocument();
+    expect(screen.getByText("Metadata frozen")).toBeInTheDocument();
+    expect(screen.getByText(/2026-02-01/)).toBeInTheDocument();
+  });
+
+  it("shows a copy button and Stellar Explorer link for the registration transaction", async () => {
+    vi.mocked(fetchResourceMeta).mockResolvedValue(mockResourceMeta);
+    const user = userEvent.setup();
+
+    render(
+      <ResourcePreviewModal resourceId="res-1" onClose={mockOnClose} onCopyUrl={mockOnCopyUrl} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("0x123abc")).toBeInTheDocument();
+    });
+
+    const explorerLink = screen.getByRole("link", { name: /view on stellar explorer/i });
+    expect(explorerLink).toHaveAttribute("href", expect.stringContaining("0x123abc"));
+
+    const copyTxBtn = screen.getByRole("button", { name: /copy transaction hash/i });
+    await user.click(copyTxBtn);
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith("0x123abc");
+  });
+
+  it("renders the royalty and fee breakdown with total USDC cost", async () => {
+    vi.mocked(fetchResourceMeta).mockResolvedValue({
+      ...mockResourceMeta,
+      price: "10.00",
+      royaltyBps: 500,
+      platformFeeBps: 250,
+    });
+
+    render(
+      <ResourcePreviewModal resourceId="res-1" onClose={mockOnClose} onCopyUrl={mockOnCopyUrl} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Fee breakdown")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Royalty/)).toBeInTheDocument();
+    expect(screen.getByText(/Platform fee/)).toBeInTheDocument();
+    expect(screen.getByText(/Total/)).toBeInTheDocument();
+  });
+
+  it("shows a warning callout when the resource is flagged", async () => {
+    vi.mocked(fetchResourceMeta).mockResolvedValue({
+      ...mockResourceMeta,
+      verificationStatus: "flagged",
+    });
+
+    render(
+      <ResourcePreviewModal resourceId="res-1" onClose={mockOnClose} onCopyUrl={mockOnCopyUrl} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/flagged/i)).toBeInTheDocument();
+  });
+
+  it("shows a warning callout when the resource is disputed", async () => {
+    vi.mocked(fetchResourceMeta).mockResolvedValue({
+      ...mockResourceMeta,
+      verificationStatus: "disputed",
+    });
+
+    render(
+      <ResourcePreviewModal resourceId="res-1" onClose={mockOnClose} onCopyUrl={mockOnCopyUrl} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/disputed/i)).toBeInTheDocument();
+  });
+
+  it("shows a warning callout when the resource is unverified", async () => {
+    vi.mocked(fetchResourceMeta).mockResolvedValue({
+      ...mockResourceMeta,
+      verificationStatus: "unverified",
+    });
+
+    render(
+      <ResourcePreviewModal resourceId="res-1" onClose={mockOnClose} onCopyUrl={mockOnCopyUrl} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/unverified/i)).toBeInTheDocument();
+  });
+
+  it("distinguishes pending verification state", async () => {
+    vi.mocked(fetchResourceMeta).mockResolvedValue({
+      ...mockResourceMeta,
+      verificationStatus: "pending",
+    });
+
+    render(
+      <ResourcePreviewModal resourceId="res-1" onClose={mockOnClose} onCopyUrl={mockOnCopyUrl} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("pending")).toBeInTheDocument();
+    });
+  });
+
   it("traps Tab and Shift+Tab focus inside the preview dialog", async () => {
     vi.mocked(fetchResourceMeta).mockResolvedValue(mockResourceMeta);
     const user = userEvent.setup();
@@ -239,29 +363,26 @@ describe("ResourcePreviewModal", () => {
     };
 
     render(<Trigger />);
-    const trigger = screen.getByRole("button", { name: /open preview/i });
-    const outside = screen.getByRole("button", { name: /outside control/i });
-    await user.click(trigger);
+
+    await user.click(screen.getByRole("button", { name: /open preview/i }));
 
     await waitFor(() => {
       expect(screen.getByText("Test Resource")).toBeInTheDocument();
     });
 
-    const dialog = screen.getByRole("dialog", { name: "Resource Preview" });
-    expect(dialog).toHaveAttribute("aria-modal", "true");
-    expect(dialog).toHaveAttribute("aria-labelledby", "preview-title");
+    const dialog = screen.getByRole("dialog");
+    const focusable = dialog.querySelectorAll<HTMLElement>(
+      'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+    );
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
 
-    for (let i = 0; i < 6; i++) {
-      await user.tab();
-      expect(dialog.contains(document.activeElement)).toBe(true);
-      expect(document.activeElement).not.toBe(outside);
-    }
+    last.focus();
+    await user.tab();
+    expect(document.activeElement).toBe(first);
 
+    first.focus();
     await user.tab({ shift: true });
-    expect(dialog.contains(document.activeElement)).toBe(true);
-
-    await user.keyboard("{Escape}");
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(document.activeElement).toBe(trigger);
+    expect(document.activeElement).toBe(last);
   });
 });

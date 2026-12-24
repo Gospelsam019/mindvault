@@ -42,5 +42,9 @@
   "language": {
     "switch_to": "English",
     "label": "Idioma"
+  },
+  "format": {
+    "usdc": "{{amount}} USDC",
+    "date_unknown": "Fecha desconocida"
   }
 }

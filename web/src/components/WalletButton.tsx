@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import type { WalletState } from "../hooks/useWalletConnection.js";
 import type { WalletId } from "../lib/walletAdapter.js";
+import { useNetworkCheck } from "../hooks/useNetworkCheck.js";
 
 interface Props {
   wallet: WalletState;
@@ -17,6 +18,9 @@ function shortAddress(addr: string): string {
  * - "restoring" → subtle skeleton so the header doesn't jump
  * - "disconnected" / "error" → "Connect wallet" button opening the adapter modal
  * - "connected" → active wallet badge + address chip + switch & disconnect controls
+ *
+ * Also renders a persistent, accessible network-mismatch banner (#382) whenever
+ * the connected wallet's network differs from the configured VITE_STELLAR_NETWORK.
  */
 export function WalletButton({ wallet }: Props) {
   const {
@@ -30,6 +34,8 @@ export function WalletButton({ wallet }: Props) {
     switchWallet,
     disconnect,
   } = wallet;
+
+  const { isMismatch, expectedNetwork, connectedNetwork } = useNetworkCheck();
 
   const [modalOpen, setModalOpen] = useState(false);
   const [connectingId, setConnectingId] = useState<WalletId | null>(null);
@@ -101,6 +107,21 @@ export function WalletButton({ wallet }: Props) {
 
   return (
     <>
+      {isMismatch && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          data-testid="network-mismatch-banner"
+          className="mb-2 flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+        >
+          <span aria-hidden="true">⚠</span>
+          <span>
+            Wrong network: wallet is on <strong>{connectedNetwork}</strong>, expected{" "}
+            <strong>{expectedNetwork}</strong>. Switch your wallet network to continue.
+          </span>
+        </div>
+      )}
+
       {status === "connected" && address ? (
         <div className="flex items-center gap-2">
           {/* Active wallet badge + green dot + address */}
@@ -217,42 +238,28 @@ export function WalletButton({ wallet }: Props) {
                           {item.name}
                         </span>
                         {isCurrent && (
-                          <span className="rounded-full bg-green-100 px-2 py-0.5 text-[10px] font-medium text-green-700 dark:bg-green-900/50 dark:text-green-300">
-                            Connected
+                          <span className="rounded-full bg-green-100 px-2 py-0.5 text-[10px] font-semibold text-green-700 dark:bg-green-900/60 dark:text-green-300">
+                            Current
                           </span>
                         )}
                         {isLastUsed && (
-                          <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300">
+                          <span className="rounded-full bg-gray-100 px-2 py-0.5 text-[10px] font-semibold text-gray-600 dark:bg-gray-700 dark:text-gray-300">
                             Last used
                           </span>
                         )}
-                        {isDetected === true && !isCurrent && (
-                          <span className="rounded-full bg-gray-100 px-2 py-0.5 text-[10px] font-medium text-gray-600 dark:bg-gray-700 dark:text-gray-300">
-                            Detected
+                        {isDetected === false && (
+                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:bg-amber-900/60 dark:text-amber-300">
+                            Not detected
                           </span>
                         )}
                       </div>
-                      <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-                        {item.description}
-                      </p>
-                      {isDetected === false && (
-                        <a
-                          href={item.installUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="mt-1 inline-block text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                        >
-                          Install {item.name} ↗
-                        </a>
-                      )}
                     </div>
-
                     <button
                       onClick={() => void handleSelectWallet(item.id)}
                       disabled={Boolean(connectingId) || isCurrent}
-                      className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-600"
+                      className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-600"
                     >
-                      {isConnecting ? "Connecting…" : isCurrent ? "Active" : "Connect"}
+                      {isConnecting ? "Connecting…" : isCurrent ? "Connected" : "Select"}
                     </button>
                   </li>
                 );

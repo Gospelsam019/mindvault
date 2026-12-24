@@ -91,6 +91,81 @@ function LazyImage({ src, alt, className = "" }: LazyImageProps) {
 }
 
 // ---------------------------------------------------------------------------
+// On-chain provenance helpers (#381)
+// ---------------------------------------------------------------------------
+
+type ProvenanceState = "verified" | "pending" | "unverified" | "flagged" | "disputed";
+
+function resolveProvenanceState(data: {
+  verificationStatus?: string;
+  onchainStatus?: string;
+  flagged?: boolean;
+  disputed?: boolean;
+}): ProvenanceState {
+  if (data.flagged) return "flagged";
+  if (data.disputed) return "disputed";
+  const status = (data.verificationStatus ?? "").toLowerCase();
+  if (status === "verified" || status === "approved") return "verified";
+  if (status === "pending" || status === "review") return "pending";
+  if (status === "flagged") return "flagged";
+  if (status === "disputed") return "disputed";
+  return "unverified";
+}
+
+const PROVENANCE_BADGE: Record<ProvenanceState, { label: string; className: string }> = {
+  verified: {
+    label: "Verified",
+    className: "bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300",
+  },
+  pending: {
+    label: "Pending verification",
+    className: "bg-yellow-100 text-yellow-800 dark:bg-yellow-900/40 dark:text-yellow-300",
+  },
+  unverified: {
+    label: "Unverified",
+    className: "bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300",
+  },
+  flagged: {
+    label: "Flagged",
+    className: "bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300",
+  },
+  disputed: {
+    label: "Disputed",
+    className: "bg-orange-100 text-orange-800 dark:bg-orange-900/40 dark:text-orange-300",
+  },
+};
+
+function truncateHash(hash: string, head = 8, tail = 6): string {
+  if (hash.length <= head + tail + 1) return hash;
+  return `${hash.slice(0, head)}…${hash.slice(-tail)}`;
+}
+
+function CopyButton({ value, label }: { value: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard?.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard unavailable – silently ignore.
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleCopy}
+      aria-label={`Copy ${label}`}
+      className="ml-1 rounded px-1.5 py-0.5 text-xs text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-900/40"
+    >
+      {copied ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // ResourcePreviewModal
 // ---------------------------------------------------------------------------
 
@@ -107,6 +182,9 @@ export function ResourcePreviewModal({
     (signal) => fetchResourceMeta(resourceId, signal),
     [resourceId],
   );
+
+  const provenanceState = data ? resolveProvenanceState(data) : "unverified";
+  const badge = PROVENANCE_BADGE[provenanceState];
 
   return (
     <ModalDialog
@@ -174,6 +252,32 @@ export function ResourcePreviewModal({
               )}
             </div>
 
+            {/* Explicit warning callouts for flagged / disputed / unverified (#381) */}
+            {provenanceState === "flagged" && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-800 dark:border-red-800 dark:bg-red-900/30 dark:text-red-300"
+              >
+                <strong>Warning:</strong> This resource has been flagged for review. Proceed with caution.
+              </div>
+            )}
+            {provenanceState === "disputed" && (
+              <div
+                role="alert"
+                className="rounded-lg border border-orange-300 bg-orange-50 p-3 text-sm text-orange-800 dark:border-orange-800 dark:bg-orange-900/30 dark:text-orange-300"
+              >
+                <strong>Warning:</strong> This resource is currently disputed. Verify provenance before purchasing.
+              </div>
+            )}
+            {provenanceState === "unverified" && (
+              <div
+                role="alert"
+                className="rounded-lg border border-gray-300 bg-gray-50 p-3 text-sm text-gray-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
+              >
+                <strong>Note:</strong> This resource has not been verified on-chain.
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-4 rounded-lg bg-gray-50 p-4 dark:bg-gray-900">
               <div>
                 <p className="text-xs font-medium uppercase text-gray-500 dark:text-gray-400">
@@ -195,9 +299,13 @@ export function ResourcePreviewModal({
                 <p className="text-xs font-medium uppercase text-gray-500 dark:text-gray-400">
                   Verification
                 </p>
-                <p className="mt-1 font-medium text-gray-900 dark:text-gray-100">
-                  {data.verificationStatus}
-                </p>
+                <div className="mt-1 flex items-center gap-1.5">
+                  <span
+                    className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${badge.className}`}
+                  >
+                    {badge.label}
+                  </span>
+                </div>
               </div>
               <div>
                 <p className="text-xs font-medium uppercase text-gray-500 dark:text-gray-400">
@@ -220,82 +328,132 @@ export function ResourcePreviewModal({
               </div>
             </div>
 
-            <div>
+            {/* On-chain provenance details (#381) */}
+            <div className="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
               <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300">
-                Content integrity
+                On-chain Provenance
               </h4>
-              {data.contentHash ? (
-                <div className="mt-1 space-y-2">
-                  <p className="text-xs text-gray-500 dark:text-gray-400">
-                    SHA-256 integrity anchor recorded in the on-chain registry metadata when this
-                    resource was registered. It identifies the exact content but is not a live
-                    re-verification of the delivered bytes.
-                  </p>
-                  <div className="flex items-start gap-2 rounded-lg bg-gray-50 p-2 dark:bg-gray-900">
-                    <code className="break-all font-mono text-xs text-gray-800 dark:text-gray-200">
-                      {data.contentHash}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(data.contentHash ?? "");
-                      }}
-                      aria-label="Copy content hash"
-                      className="shrink-0 rounded px-1.5 py-0.5 text-xs font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-gray-800"
-                    >
-                      Copy
-                    </button>
+              <dl className="mt-2 space-y-2 text-xs">
+                {data.attestationHash && (
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-gray-500 dark:text-gray-400">Attestation hash</dt>
+                    <dd className="flex items-center font-mono text-gray-900 dark:text-gray-100">
+                      <span title={data.attestationHash}>{truncateHash(data.attestationHash)}</span>
+                      <CopyButton value={data.attestationHash} label="attestation hash" />
+                    </dd>
                   </div>
-                  {data.onchainStatus === "registered" && data.onchainTxHash && (
-                    <ExplorerLink
-                      type="tx"
-                      value={data.onchainTxHash}
-                      className="text-xs text-indigo-500 hover:text-indigo-600 dark:text-indigo-400 dark:hover:text-indigo-300"
-                    >
-                      View registration on Stellar Explorer ↗
-                    </ExplorerLink>
-                  )}
+                )}
+                {data.contentSha256 && (
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-gray-500 dark:text-gray-400">Content SHA-256</dt>
+                    <dd className="flex items-center font-mono text-gray-900 dark:text-gray-100">
+                      <span title={data.contentSha256}>{truncateHash(data.contentSha256)}</span>
+                      <CopyButton value={data.contentSha256} label="content SHA-256" />
+                    </dd>
+                  </div>
+                )}
+                {data.verifiedAt && (
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-gray-500 dark:text-gray-400">Verified at</dt>
+                    <dd className="text-gray-900 dark:text-gray-100">
+                      {new Date(data.verifiedAt).toLocaleString()}
+                    </dd>
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-gray-500 dark:text-gray-400">Metadata freeze</dt>
+                  <dd
+                    className={
+                      data.metadataFrozen
+                        ? "font-medium text-blue-700 dark:text-blue-300"
+                        : "text-gray-900 dark:text-gray-100"
+                    }
+                  >
+                    {data.metadataFrozen ? "Frozen" : "Not frozen"}
+                  </dd>
                 </div>
-              ) : (
-                <p className="mt-1 text-sm italic text-gray-400 dark:text-gray-500">
-                  No integrity anchor available for this resource.
-                </p>
-              )}
+                {data.onchainTxHash && (
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-gray-500 dark:text-gray-400">Registration tx</dt>
+                    <dd className="flex items-center font-mono text-gray-900 dark:text-gray-100">
+                      <span title={data.onchainTxHash}>{truncateHash(data.onchainTxHash)}</span>
+                      <CopyButton value={data.onchainTxHash} label="registration transaction hash" />
+                      <ExplorerLink
+                        type="tx"
+                        value={data.onchainTxHash}
+                        className="ml-1 text-xs text-indigo-500 hover:text-indigo-600 dark:text-indigo-400 dark:hover:text-indigo-300"
+                      >
+                        ↗
+                      </ExplorerLink>
+                    </dd>
+                  </div>
+                )}
+              </dl>
             </div>
 
-            <div className="mt-6 flex flex-wrap justify-end gap-3 border-t border-gray-200 pt-4 dark:border-gray-700">
-              <button
-                type="button"
-                onClick={onClose}
-                className="rounded-lg px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700"
-              >
-                Close
-              </button>
-              {onOpenFullPage && (
-                <button
-                  type="button"
-                  onClick={onOpenFullPage}
-                  className="rounded-lg border border-indigo-200 px-4 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-50 dark:border-indigo-800 dark:text-indigo-300 dark:hover:bg-indigo-950"
-                >
-                  Open page
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  onCopyUrl?.(data.accessUrl);
-                }}
-                className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
-              >
-                Copy access URL
-              </button>
+            {/* Fee breakdown preview (#381) */}
+            <div className="rounded-lg bg-gray-50 p-4 dark:bg-gray-900">
+              <h4 className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                Fee Breakdown
+              </h4>
+              <dl className="mt-2 space-y-1 text-xs">
+                <div className="flex items-center justify-between">
+                  <dt className="text-gray-500 dark:text-gray-400">Resource price</dt>
+                  <dd className="text-gray-900 dark:text-gray-100">{data.price} USDC</dd>
+                </div>
+                {typeof data.platformFee === "number" && (
+                  <div className="flex items-center justify-between">
+                    <dt className="text-gray-500 dark:text-gray-400">Platform fee</dt>
+                    <dd className="text-gray-900 dark:text-gray-100">{data.platformFee} USDC</dd>
+                  </div>
+                )}
+                {typeof data.royalty === "number" && (
+                  <div className="flex items-center justify-between">
+                    <dt className="text-gray-500 dark:text-gray-400">Royalty</dt>
+                    <dd className="text-gray-900 dark:text-gray-100">{data.royalty} USDC</dd>
+                  </div>
+                )}
+                <div className="flex items-center justify-between border-t border-gray-200 pt-1 font-medium dark:border-gray-700">
+                  <dt className="text-gray-700 dark:text-gray-300">Total</dt>
+                  <dd className="text-indigo-600 dark:text-indigo-400">
+                    {(
+                      Number(data.price) +
+                      (typeof data.platformFee === "number" ? data.platformFee : 0) +
+                      (typeof data.royalty === "number" ? data.royalty : 0)
+                    ).toFixed(2)}{" "}
+                    USDC
+                  </dd>
+                </div>
+              </dl>
+            </div>
+
+            {/* Actions */}
+            <div className="flex flex-wrap items-center gap-2 pt-2">
               {onBuy && (
                 <button
                   type="button"
                   onClick={onBuy}
-                  className="rounded-lg bg-green-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-green-700 focus:outline-none focus:ring-2 focus:ring-green-500 focus:ring-offset-2"
+                  className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
                 >
-                  Buy {data.price} USDC
+                  Buy for {data.price} USDC
+                </button>
+              )}
+              {onOpenFullPage && (
+                <button
+                  type="button"
+                  onClick={onOpenFullPage}
+                  className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-800"
+                >
+                  Open full page
+                </button>
+              )}
+              {onCopyUrl && (
+                <button
+                  type="button"
+                  onClick={() => onCopyUrl(window.location.href)}
+                  className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-800"
+                >
+                  Copy link
                 </button>
               )}
             </div>

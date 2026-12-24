@@ -42,5 +42,32 @@
   "language": {
     "switch_to": "Español",
     "label": "Language"
+  },
+  "common": {
+    "close": "Close",
+    "cancel": "Cancel",
+    "confirm": "Confirm",
+    "loading": "Loading…",
+    "retry": "Retry",
+    "dismiss": "Dismiss"
+  },
+  "banner": {
+    "network_mismatch_title": "Network mismatch",
+    "network_mismatch_description": "Your wallet is connected to a different network than the app expects. Switch networks to continue.",
+    "switch_network": "Switch network"
+  },
+  "modal": {
+    "publish_title": "Publish a resource",
+    "publish_description": "Share your resource with the MindVault catalog.",
+    "purchase_title": "Confirm purchase",
+    "purchase_description": "You are about to purchase this resource with USDC.",
+    "provenance_title": "Provenance details",
+    "provenance_description": "On-chain history for this resource.",
+    "price_label": "Price",
+    "timestamp_label": "Timestamp"
+  },
+  "format": {
+    "usdc_price": "{{amount}} USDC",
+    "date_unknown": "Unknown date"
   }
 }
