@@ -105,6 +105,8 @@ export {
   type SimulationPreflightResult,
   type SimulateAndEstimateOptions,
 } from "./simulation.js";
+
+export {
   SUPPORTED_EVENT_TOPICS,
   decodeContractEvent,
   isUnknownRegistryEvent,

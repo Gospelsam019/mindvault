@@ -75,10 +75,10 @@ export function assertValidContractId(value: unknown, label = "contract ID"): st
       `Invalid ${label}: expected a Stellar contract ID (C...), received an account public key (G...).`,
     );
   }
-  if (value.trim().length === 0) {
+  if ((value as string).trim().length === 0) {
     throw new Error(`Invalid ${label}: expected a non-empty Stellar contract ID (C...).`);
   }
-  if (CONTRACT_SHAPE_PATTERN.test(value)) {
+  if (CONTRACT_SHAPE_PATTERN.test(value as string)) {
     throw new Error(
       `Invalid ${label}: Stellar contract ID failed StrKey CRC16 checksum validation.`,
     );
@@ -111,10 +111,10 @@ export function assertValidAccountId(value: unknown, label = "account ID"): stri
       `Invalid ${label}: expected a Stellar account public key (G...), received a contract ID (C...).`,
     );
   }
-  if (value.trim().length === 0) {
+  if ((value as string).trim().length === 0) {
     throw new Error(`Invalid ${label}: expected a non-empty Stellar account public key (G...).`);
   }
-  if (ACCOUNT_SHAPE_PATTERN.test(value)) {
+  if (ACCOUNT_SHAPE_PATTERN.test(value as string)) {
     throw new Error(
       `Invalid ${label}: Stellar account public key failed StrKey CRC16 checksum validation.`,
     );

@@ -262,14 +262,6 @@ export function validateNetworkConfig(input: NetworkConfigInput): NetworkValidat
     }
   }
 
-  if (input.registryContractId) {
-    if (!isValidContractId(input.registryContractId)) {
-      const detail = looksLikeSecretSeed(input.registryContractId)
-        ? "received a secret seed ([REDACTED]) instead of a contract ID (C...)"
-        : "not a valid Stellar contract ID (C... with valid StrKey checksum)";
-      issues.push({
-        field: "VAULT_REGISTRY_CONTRACT_ID",
-        message: `VAULT_REGISTRY_CONTRACT_ID is invalid: ${detail}.`,
   if (input.registryContractId !== undefined) {
     const trimmedRegistryId = input.registryContractId.trim();
     if (trimmedRegistryId) {
