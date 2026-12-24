@@ -43,13 +43,23 @@ export interface PreviewSnapshot {
  */
 export const CATALOG_CACHE_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 
-/** Environment variables controlling cache lifetime (#573). */
+/** Environment variables controlling cache lifetime (#573, #435). */
 export const CATALOG_CACHE_ENV_VARS = {
   /** Age at which a snapshot starts being served with a staleness warning. */
   ttlMs: "MINDVAULT_CATALOG_CACHE_TTL_MS",
   /** Age past which a snapshot is not served at all. 0 disables the limit. */
   maxAgeMs: "MINDVAULT_CATALOG_CACHE_MAX_AGE_MS",
+  /** Age past which a snapshot is served immediately while refreshing in the background. */
+  softTtlMs: "MINDVAULT_CATALOG_CACHE_SOFT_TTL_MS",
+  /** Age past which a snapshot is hard-expired and reads must block for fresh data. */
+  hardTtlMs: "MINDVAULT_CATALOG_CACHE_HARD_TTL_MS",
 } as const;
+
+/** Default soft-TTL for stale-while-revalidate (5 minutes). */
+export const CATALOG_CACHE_DEFAULT_SOFT_TTL_MS = 5 * 60 * 1000;
+
+/** Default hard-TTL for stale-while-revalidate (1 hour). */
+export const CATALOG_CACHE_DEFAULT_HARD_TTL_MS = 60 * 60 * 1000;
 
 /**
  * How long a snapshot stays useful.
@@ -66,6 +76,10 @@ export const CATALOG_CACHE_ENV_VARS = {
 export interface CatalogCacheConfig {
   ttlMs: number;
   maxAgeMs: number;
+  /** Optional stale-while-revalidate soft TTL in ms (#435). */
+  softTtlMs?: number;
+  /** Optional stale-while-revalidate hard TTL in ms (#435). */
+  hardTtlMs?: number;
 }
 
 export const DEFAULT_CATALOG_CACHE_CONFIG: CatalogCacheConfig = {
@@ -100,16 +114,34 @@ export function resolveCatalogCacheConfig(
     DEFAULT_CATALOG_CACHE_CONFIG.maxAgeMs,
   );
 
-  // A max age below the staleness threshold would mean a snapshot is withheld
-  // before it is ever labelled stale, making ttlMs unreachable. Honour the
-  // stricter intent by pulling ttl down rather than silently ignoring one.
-  return maxAgeMs > 0 && maxAgeMs < ttlMs ? { ttlMs: maxAgeMs, maxAgeMs } : { ttlMs, maxAgeMs };
+  const base =
+    maxAgeMs > 0 && maxAgeMs < ttlMs ? { ttlMs: maxAgeMs, maxAgeMs } : { ttlMs, maxAgeMs };
+  const rawSoft = env[CATALOG_CACHE_ENV_VARS.softTtlMs];
+  const rawHard = env[CATALOG_CACHE_ENV_VARS.hardTtlMs];
+  const result: CatalogCacheConfig = { ...base };
+  if (rawSoft != null && rawSoft.trim() !== "") {
+    result.softTtlMs = parseDuration(rawSoft, CATALOG_CACHE_DEFAULT_SOFT_TTL_MS);
+  }
+  if (rawHard != null && rawHard.trim() !== "") {
+    result.hardTtlMs = parseDuration(rawHard, CATALOG_CACHE_DEFAULT_HARD_TTL_MS);
+  }
+  if (
+    result.softTtlMs !== undefined &&
+    result.hardTtlMs !== undefined &&
+    result.hardTtlMs > 0 &&
+    result.hardTtlMs < result.softTtlMs
+  ) {
+    result.softTtlMs = result.hardTtlMs;
+  }
+  return result;
 }
 
 let config: CatalogCacheConfig = { ...DEFAULT_CATALOG_CACHE_CONFIG };
 // Snapshots are keyed by cache scope (#85) so one context never serves another.
 let catalogs = new Map<string, CatalogSnapshot>();
 let previews: Record<string, PreviewSnapshot> = {};
+// Single-flight in-progress background revalidations keyed by cache scope (#435).
+let inflightRefreshes = new Map<string, Promise<RevalidateCatalogResult<CatalogRevalidationResponse>>>();
 
 /** Apply a cache lifetime. Called once at startup from the environment. */
 export function configureCatalogCache(next: CatalogCacheConfig): void {
@@ -370,6 +402,145 @@ export async function revalidateCatalogCache<
 }
 
 /**
+ * Stale-while-revalidate cache status (#435).
+ * - `fresh`: served from cache within `softTtlMs`.
+ * - `stale_revalidating`: served immediately from cache between `softTtlMs` and `hardTtlMs`
+ *   while a single-flight background refresh updates the cache.
+ * - `revalidated`: blocked for a fresh upstream fetch (cache miss, hard-expired, `bypassCache`, or paid preflight).
+ * - `miss_fallback`: upstream fetch failed and no valid cache entry could be served.
+ */
+export type CatalogCacheStatus =
+  | "fresh"
+  | "stale_revalidating"
+  | "revalidated"
+  | "miss_fallback";
+
+export interface ReadCatalogSwrOptions<
+  T extends CatalogRevalidationResponse = CatalogRevalidationResponse,
+> extends RevalidateCatalogOptions<T> {
+  /** Force a fresh upstream fetch, bypassing any cached entry. */
+  bypassCache?: boolean;
+  /** Always bypass stale serving before paid purchase preflight. */
+  isPaidPreflight?: boolean;
+  /** Override soft TTL (ms) for this read. */
+  softTtlMs?: number;
+  /** Override hard TTL (ms) for this read. */
+  hardTtlMs?: number;
+}
+
+export interface ReadCatalogSwrResult<
+  T extends CatalogRevalidationResponse = CatalogRevalidationResponse,
+> {
+  cacheStatus: CatalogCacheStatus;
+  resources: unknown[] | null;
+  savedAtMs: number | null;
+  /** Present when `cacheStatus === "stale_revalidating"`; resolves when background refresh finishes. */
+  backgroundRefresh: Promise<RevalidateCatalogResult<T>> | null;
+  /** Present when a blocking revalidation ran. */
+  revalidation?: RevalidateCatalogResult<T>;
+}
+
+/** Resolve effective soft/hard TTLs for stale-while-revalidate (#435). */
+export function getCatalogSwrTtls(overrides?: {
+  softTtlMs?: number;
+  hardTtlMs?: number;
+}): { softTtlMs: number; hardTtlMs: number } {
+  const softTtlMs =
+    overrides?.softTtlMs ?? config.softTtlMs ?? CATALOG_CACHE_DEFAULT_SOFT_TTL_MS;
+  const hardTtlMs =
+    overrides?.hardTtlMs ?? config.hardTtlMs ?? CATALOG_CACHE_DEFAULT_HARD_TTL_MS;
+  return hardTtlMs > 0 && hardTtlMs < softTtlMs
+    ? { softTtlMs: hardTtlMs, hardTtlMs }
+    : { softTtlMs, hardTtlMs };
+}
+
+function startSingleFlightRefresh<
+  T extends CatalogRevalidationResponse = CatalogRevalidationResponse,
+>(scope: string, opts: RevalidateCatalogOptions<T>): Promise<RevalidateCatalogResult<T>> {
+  const existing = inflightRefreshes.get(scope);
+  if (existing) {
+    return existing as Promise<RevalidateCatalogResult<T>>;
+  }
+  const promise = revalidateCatalogCache({ ...opts, scope }).finally(() => {
+    if (inflightRefreshes.get(scope) === promise) {
+      inflightRefreshes.delete(scope);
+    }
+  });
+  inflightRefreshes.set(
+    scope,
+    promise as Promise<RevalidateCatalogResult<CatalogRevalidationResponse>>,
+  );
+  return promise;
+}
+
+/**
+ * Read the catalog with stale-while-revalidate semantics (#435).
+ *
+ * - When `bypassCache` or `isPaidPreflight` is true, always blocks for a fresh
+ *   upstream fetch so paid operations never rely on stale prices.
+ * - Within `softTtlMs`, returns the cached snapshot immediately (`cacheStatus: "fresh"`).
+ * - Between `softTtlMs` and `hardTtlMs`, returns the cached snapshot immediately
+ *   with `cacheStatus: "stale_revalidating"` while coalescing a single-flight
+ *   background refresh.
+ * - On cache miss or past `hardTtlMs`, blocks for fresh data.
+ */
+export async function readCatalogWithRevalidation<
+  T extends CatalogRevalidationResponse = CatalogRevalidationResponse,
+>(opts: ReadCatalogSwrOptions<T>): Promise<ReadCatalogSwrResult<T>> {
+  const scope = opts.scope ?? currentCatalogCacheScope();
+  const now = opts.now ?? Date.now;
+  const nowMs = now();
+  const mustBypass = Boolean(opts.bypassCache || opts.isPaidPreflight);
+
+  if (!mustBypass) {
+    const snapshot = getCatalogSnapshot(nowMs, scope);
+    if (snapshot) {
+      const { softTtlMs, hardTtlMs } = getCatalogSwrTtls({
+        softTtlMs: opts.softTtlMs,
+        hardTtlMs: opts.hardTtlMs,
+      });
+      const ageMs = Math.max(0, nowMs - snapshot.savedAtMs);
+      if (ageMs <= softTtlMs) {
+        return {
+          cacheStatus: "fresh",
+          resources: snapshot.resources,
+          savedAtMs: snapshot.savedAtMs,
+          backgroundRefresh: null,
+        };
+      }
+      if (hardTtlMs <= 0 || ageMs <= hardTtlMs) {
+        const backgroundRefresh = startSingleFlightRefresh(scope, opts);
+        return {
+          cacheStatus: "stale_revalidating",
+          resources: snapshot.resources,
+          savedAtMs: snapshot.savedAtMs,
+          backgroundRefresh,
+        };
+      }
+      // Hard-expired: fall through to blocking fetch.
+    }
+  }
+
+  const revalidation = await startSingleFlightRefresh(scope, opts);
+  if (revalidation.revalidated) {
+    return {
+      cacheStatus: "revalidated",
+      resources: revalidation.resources,
+      savedAtMs: now(),
+      backgroundRefresh: null,
+      revalidation,
+    };
+  }
+  return {
+    cacheStatus: "miss_fallback",
+    resources: null,
+    savedAtMs: null,
+    backgroundRefresh: null,
+    revalidation,
+  };
+}
+
+/**
  * Test-only: clear the in-memory snapshots so the "no cache" path is testable.
  * Also restores the default lifetime, so one test's TTL cannot leak into the
  * next.
@@ -377,5 +548,6 @@ export async function revalidateCatalogCache<
 export function _clearCatalogCache(): void {
   catalogs = new Map();
   previews = {};
+  inflightRefreshes = new Map();
   config = { ...DEFAULT_CATALOG_CACHE_CONFIG };
 }

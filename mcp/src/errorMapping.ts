@@ -404,3 +404,11 @@ export function throwHttpError(input: {
 }): never {
   throw mcpError(mapHttpError(input));
 }
+
+export {
+  CONTRACT_ERROR_REMEDIATION_REGISTRY,
+  explainContractError,
+  checkContractErrorParity,
+  type ContractErrorRemediation,
+  type ContractErrorParityResult,
+} from "./contractErrorRegistry.js";

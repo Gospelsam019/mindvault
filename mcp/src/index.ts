@@ -5646,6 +5646,14 @@ async function startHttpMode(host: string, port: number): Promise<void> {
 }
 
 if (!process.env.VITEST) {
+  const { parseDoctorArgs, runDoctor, formatDoctorReport } = await import("./doctor.js");
+  const doctorArgs = parseDoctorArgs(process.argv.slice(2));
+  if (doctorArgs.isDoctor) {
+    const report = await runDoctor({ profile: doctorArgs.profile });
+    process.stdout.write(`${formatDoctorReport(report, doctorArgs.json)}\n`);
+    process.exit(report.exitCode);
+  }
+
   const mode = parseTransportArgs(process.argv.slice(2));
   if (mode.kind === "http") {
     await startHttpMode(mode.host, mode.port);
